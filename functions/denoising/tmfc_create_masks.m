@@ -10,8 +10,16 @@ function [masks] = tmfc_create_masks(SPM_paths,subject_paths,anat_paths,func_pat
 % License: GPL-3.0-or-later
 % Contact: masharipov@ihb.spb.ru
 
-% Detect PCT availability
-hasPCT = (exist('parfor','builtin')==5) && license('test','Distrib_Computing_Toolbox');
+% Check headless mode
+%--------------------------------------------------------------------------
+if ~isfield(options,'headless') || isempty(options.headless)
+    options.headless = false;
+end
+validateattributes(options.headless,{'numeric','logical'},{'real','finite','scalar'});
+if ~ismember(options.headless,[0 1])
+    error('headless must be 0 or 1.');
+end
+showGUI = ~options.headless && usejava('desktop');
 
 % Create mask subfolders
 %--------------------------------------------------------------------------
@@ -34,7 +42,11 @@ if manual_existing_seg && numel(seg_paths) ~= nSub
            ') must match the number of subjects (' num2str(nSub) ').']);
 end
 
+native_space = isfield(options,'space') && strcmpi(options.space,'Native');
 mask_folder_name = tmfc_mask_folder_name(options);
+if native_space
+    mask_folder_name = ['[Native]_' mask_folder_name];
+end
 
 if ~isfield(options,'reuse_existing_masks')
     options.reuse_existing_masks = 1;
@@ -54,78 +66,85 @@ end
 masks.glm_paths = glm_paths; 
 masks.mask_paths = mask_paths;
 
-% Try to reuse existing final masks with identical mask parameters
+% Validate selected functional images
 %--------------------------------------------------------------------------
-if options.reuse_existing_masks == 1
+for iSub = 1:nSub
+    SPM = load(SPM_paths{iSub}).SPM;
 
-    reused_masks = false(nSub,1);
-    prev_mask_dirs = cell(nSub,1);
-
-    for iSub = 1:nSub
-        % Check masks in the current GLM first
-        if tmfc_check_existing_final_masks(mask_paths{iSub},options)
-            prev_mask_dirs{iSub} = mask_paths{iSub};
-            reused_masks(iSub) = true;
-        else
-            % Look for masks from other GLMs
-            prev_mask_dirs{iSub} = tmfc_find_existing_mask_dir(subject_paths{iSub},SPM_paths{iSub},mask_folder_name);
-            if ~isempty(prev_mask_dirs{iSub})
-                reused_masks(iSub) = tmfc_check_existing_final_masks(prev_mask_dirs{iSub},options);
-            end
-        end
+    if numel(func_paths(iSub).fname) ~= numel(SPM.xY.VY)
+        error('Functional scan count differs from the GLM for subject %d.',iSub);
     end
 
-    if all(reused_masks)
+    V = spm_vol(char(func_paths(iSub).fname));
+    if numel(V) ~= numel(SPM.xY.VY)
+        error('Select one functional volume per scan for subject %d.',iSub);
+    end
 
-        disp('Existing final masks with identical mask parameters were found for all subjects.');
-        disp('Reusing existing masks and skipping mask creation.');
-
-        for iSub = 1:nSub
-            if ~strcmpi(prev_mask_dirs{iSub},mask_paths{iSub})
-                tmfc_copy_existing_final_masks(prev_mask_dirs{iSub},mask_paths{iSub},options);
-            end
-        end
-
-        if sum(options.aCompCor)~=0 || ~strcmpi(options.WM_CSF,'none')
-            masks.WM  = cell(nSub,1);
-            masks.CSF = cell(nSub,1);
-            for iSub = 1:nSub
-                masks.WM{iSub,1}  = fullfile(mask_paths{iSub},'rw_WM_mask_eroded_no_brainstem.nii');
-                masks.CSF{iSub,1} = fullfile(mask_paths{iSub},'rw_CSF_mask_eroded_only_ventricles.nii');
-            end
-        end
-
-        if options.DVARS == 1
-            masks.GM = cell(nSub,1);
-            for iSub = 1:nSub
-                masks.GM{iSub,1} = fullfile(mask_paths{iSub},'rw_GM_mask.nii');
-            end
-        end
-
-        if ~strcmpi(options.GSR,'none')
-            masks.WB = cell(nSub,1);
-            for iSub = 1:nSub
-                masks.WB{iSub,1} = fullfile(mask_paths{iSub},'rw_Whole_brain_mask.nii');
-            end
-        end
-
-        return
-
-    elseif any(reused_masks)
-
-        fprintf('Reusable final masks were found for %d/%d subjects only.\n',sum(reused_masks),nSub);
-        disp('For safety, mask creation will be run for all subjects.');
-
-    else
-
-        disp('No complete reusable final masks found. Creating masks.');
-
+    mask = spm_vol(fullfile(fileparts(SPM_paths{iSub}),'mask.nii'));
+    [sts, ~] = spm_check_orientations([mask; V(:)],false);
+    if ~sts
+        error('Functional images and GLM mask have different geometries for subject %d.\n%s',iSub,SPM_paths{iSub});
     end
 end
+
+% Try to reuse existing final masks with identical mask parameters
+%--------------------------------------------------------------------------
+mask_names = {'rw_WM_mask_eroded_no_brainstem.nii', ...
+              'rw_CSF_mask_eroded_only_ventricles.nii', ...
+              'rw_GM_mask.nii', 'rw_Whole_brain_mask.nii'};
+if native_space
+    mask_names = strrep(mask_names,'rw_','r_');
+end
+mask_fields = {'WM','CSF','GM','WB'};
+need_WM_CSF = sum(options.aCompCor)~=0 || ~strcmpi(options.WM_CSF,'none');
+need_masks = [need_WM_CSF need_WM_CSF options.DVARS == 1 ~strcmpi(options.GSR,'none')];
+create_final_masks = repmat(need_masks,nSub,1);
+
+for iMask = find(need_masks)
+    final_paths = cell(nSub,1);
+    for iSub = 1:nSub
+        final_paths{iSub,1} = fullfile(mask_paths{iSub},mask_names{iMask});
+    end
+    masks.(mask_fields{iMask}) = final_paths;
+end
+
+% Check current GLM and search other GLMs for missing masks
+for iSub = 1:nSub
+    if ~any(need_masks), break; end
+    Vmask = spm_vol(fullfile(fileparts(SPM_paths{iSub}),'mask.nii'));
+    GLM_mask = spm_read_vols(Vmask)>0;
+
+    % Reuse compatible final masks in the current GLM
+    for iMask = find(need_masks)
+        filename = fullfile(mask_paths{iSub},mask_names{iMask});
+        if tmfc_check_existing_final_mask(filename,Vmask,GLM_mask)
+            create_final_masks(iSub,iMask) = false;
+        end
+    end
+
+    if options.reuse_existing_masks == 1 && any(create_final_masks(iSub,:))
+        create_final_masks(iSub,:) = tmfc_reuse_existing_final_masks(subject_paths{iSub},SPM_paths{iSub}, ...
+            mask_folder_name,mask_paths{iSub},mask_names,create_final_masks(iSub,:),Vmask,GLM_mask);
+    end
+end
+clear Vmask GLM_mask filename
+
+nReused = nSub*sum(need_masks)-nnz(create_final_masks);
+if nReused > 0
+    fprintf('Reusing %d/%d required final masks.\n',nReused,nSub*sum(need_masks));
+end
+
+if ~any(create_final_masks(:))
+    disp('All required final masks are available. Skipping mask creation.');
+    return
+end
+
+create_masks = any(create_final_masks,2);
 
 % Copy structural T1 files
 %--------------------------------------------------------------------------
 for iSub = 1:nSub
+    if ~create_masks(iSub), continue; end
     anat_paths{iSub} = regexprep(anat_paths{iSub}, ',\d+$', '');
 
     [anat_dir, anat_name, anat_ext] = fileparts(anat_paths{iSub});
@@ -232,13 +251,33 @@ spm_get_defaults('cmdline',true);
 
 existing_seg_available = false(nSub,1);
 
+batch = cell(nSub,1);
+ref_paths = cell(nSub,1);
 jSub = 0;
 for iSub = 1:nSub
+    if ~create_masks(iSub), continue; end
+    ref_paths{iSub} = func_paths(iSub).fname{1};
     forward_field{iSub,1} = fullfile(segment_paths{iSub},['y_',anat_file{iSub}]);
     bias_corrected{iSub,1} = fullfile(segment_paths{iSub},['m',anat_file{iSub}]);
     GM{iSub,1} = fullfile(segment_paths{iSub},['c1',anat_file{iSub}]);
     WM{iSub,1} = fullfile(segment_paths{iSub},['c2',anat_file{iSub}]);
     CSF{iSub,1} = fullfile(segment_paths{iSub},['c3',anat_file{iSub}]);
+
+    inverse_field{iSub,1} = fullfile(segment_paths{iSub},['iy_',anat_file{iSub}]);
+    if native_space && auto_existing_seg
+        inverse_src = fullfile(fileparts(source_GM{iSub}),['iy_',anat_file{iSub}]);
+        if exist(inverse_src,'file')
+            inverse_field{iSub} = inverse_src;
+        end
+    elseif native_space && manual_existing_seg
+        if isfield(seg_paths,'invdef') && ~isempty(seg_paths(iSub).invdef)
+            inverse_field{iSub} = regexprep(seg_paths(iSub).invdef,',\d+$','');
+        elseif isfield(seg_paths,'def') && ~isempty(seg_paths(iSub).def)
+            [def_dir,def_name,def_ext] = fileparts(regexprep(seg_paths(iSub).def,',\d+$',''));
+            inverse_src = fullfile(def_dir,['i' def_name def_ext]);
+            if exist(inverse_src,'file'), inverse_field{iSub} = inverse_src; end
+        end
+    end
 
     % Try to copy existing segmentation files (automatically)
     if auto_existing_seg
@@ -247,14 +286,16 @@ for iSub = 1:nSub
             exist(source_GM{iSub},'file') && ...
             exist(source_WM{iSub},'file') && ...
             exist(source_CSF{iSub},'file') && ...
-            exist(source_forward_field{iSub},'file');
+            (exist(source_forward_field{iSub},'file') || (native_space && exist(inverse_field{iSub},'file')));
 
         if existing_seg_available(iSub)
 
             GM{iSub,1}            = tmfc_copy_seg_file(source_GM{iSub},segment_paths{iSub});
             WM{iSub,1}            = tmfc_copy_seg_file(source_WM{iSub},segment_paths{iSub});
             CSF{iSub,1}           = tmfc_copy_seg_file(source_CSF{iSub},segment_paths{iSub});
-            forward_field{iSub,1} = tmfc_copy_seg_file(source_forward_field{iSub},segment_paths{iSub});
+            if exist(source_forward_field{iSub},'file')
+                forward_field{iSub,1} = tmfc_copy_seg_file(source_forward_field{iSub},segment_paths{iSub});
+            end
 
             if exist(source_bias_corrected{iSub},'file')
                 bias_corrected{iSub,1} = tmfc_copy_seg_file(source_bias_corrected{iSub},segment_paths{iSub});
@@ -268,21 +309,24 @@ for iSub = 1:nSub
     elseif manual_existing_seg
 
         if isfield(seg_paths,'GM') && isfield(seg_paths,'WM') && ...
-           isfield(seg_paths,'CSF') && isfield(seg_paths,'def')
+           isfield(seg_paths,'CSF') && (isfield(seg_paths,'def') || native_space)
 
             if ~isempty(seg_paths(iSub).GM) && ~isempty(seg_paths(iSub).WM) && ...
-               ~isempty(seg_paths(iSub).CSF) && ~isempty(seg_paths(iSub).def) && ...
+               ~isempty(seg_paths(iSub).CSF) && ...
                exist(regexprep(seg_paths(iSub).GM, ',\d+$', ''),'file') && ...
                exist(regexprep(seg_paths(iSub).WM, ',\d+$', ''),'file') && ...
                exist(regexprep(seg_paths(iSub).CSF,',\d+$', ''),'file') && ...
-               exist(regexprep(seg_paths(iSub).def,',\d+$', ''),'file')
+               ((isfield(seg_paths,'def') && ~isempty(seg_paths(iSub).def) && ...
+                 exist(regexprep(seg_paths(iSub).def,',\d+$', ''),'file')) || (native_space && exist(inverse_field{iSub},'file')))
 
                 existing_seg_available(iSub) = true;
 
                 GM{iSub,1}            = tmfc_copy_seg_file(seg_paths(iSub).GM, segment_paths{iSub});
                 WM{iSub,1}            = tmfc_copy_seg_file(seg_paths(iSub).WM, segment_paths{iSub});
                 CSF{iSub,1}           = tmfc_copy_seg_file(seg_paths(iSub).CSF,segment_paths{iSub});
-                forward_field{iSub,1} = tmfc_copy_seg_file(seg_paths(iSub).def,segment_paths{iSub});
+                if isfield(seg_paths,'def') && ~isempty(seg_paths(iSub).def) && exist(regexprep(seg_paths(iSub).def,',\d+$',''),'file')
+                    forward_field{iSub,1} = tmfc_copy_seg_file(seg_paths(iSub).def,segment_paths{iSub});
+                end
 
                 if isfield(seg_paths,'m') && ~isempty(seg_paths(iSub).m) && ...
                    exist(regexprep(seg_paths(iSub).m,',\d+$',''),'file')
@@ -299,10 +343,13 @@ for iSub = 1:nSub
     end
 
     if existing_seg_available(iSub)
+        if native_space && exist(inverse_field{iSub},'file')
+            inverse_field{iSub,1} = tmfc_copy_seg_file(inverse_field{iSub},segment_paths{iSub});
+        end
         continue
     end
 
-    if ~exist(bias_corrected{iSub},'file') || ~exist(GM{iSub},'file') || ~exist(WM{iSub},'file') || ~exist(CSF{iSub},'file') || ~exist(forward_field{iSub},'file')
+    if ~exist(GM{iSub},'file') || ~exist(WM{iSub},'file') || ~exist(CSF{iSub},'file') || (~exist(forward_field{iSub},'file') && ~(native_space && exist(inverse_field{iSub},'file')))
         matlabbatch{1}.spm.spatial.preproc.channel.vols = anat_copy_paths(iSub);
         matlabbatch{1}.spm.spatial.preproc.channel.biasreg = 0.001;
         matlabbatch{1}.spm.spatial.preproc.channel.biasfwhm = 60;
@@ -337,506 +384,588 @@ for iSub = 1:nSub
         matlabbatch{1}.spm.spatial.preproc.warp.affreg = 'mni';
         matlabbatch{1}.spm.spatial.preproc.warp.fwhm = 0;
         matlabbatch{1}.spm.spatial.preproc.warp.samp = 3;
-        matlabbatch{1}.spm.spatial.preproc.warp.write = [0 1];
+        matlabbatch{1}.spm.spatial.preproc.warp.write = [double(native_space) 1];
+        if native_space
+            inverse_field{iSub} = fullfile(segment_paths{iSub},['iy_',anat_file{iSub}]);
+        end
         matlabbatch{1}.spm.spatial.preproc.warp.vox = NaN;
         matlabbatch{1}.spm.spatial.preproc.warp.bb = [NaN NaN NaN
                                                       NaN NaN NaN];
         jSub = jSub + 1;
-        batch{jSub} = matlabbatch;
+        batch{iSub} = matlabbatch;
         clear matlabbatch
     else
         % Complete segmentation already exists in TMFC_denoise/Segment
+        if ~exist(bias_corrected{iSub},'file')
+            bias_corrected{iSub,1} = anat_copy_paths{iSub};
+        end
+        if native_space && exist(inverse_field{iSub},'file')
+            inverse_field{iSub,1} = tmfc_copy_seg_file(inverse_field{iSub},segment_paths{iSub});
+        end
         existing_seg_available(iSub) = true;
     end
 end
 
 if use_existing_seg
     fprintf('Existing complete SPM segmentation found for %d/%d subjects.\n', ...
-        sum(existing_seg_available), nSub);
+        sum(existing_seg_available), sum(create_masks));
 
-    if any(~existing_seg_available)
+    if jSub > 0
         fprintf('SPM segmentation will be run for %d subject(s) with incomplete segmentation files.\n',jSub);
     end
 end
 
-if jSub == 1
-    spm_jobman('run',batch{1});
-elseif jSub > 1
-    % Waitbar
-    tmfc_progress('init', jSub, 'Segmentation');
-    % Parallel mode, PCT only 
-    if options.parallel == 1 && hasPCT
-        % Init parpool
-        if isempty(gcp('nocreate')), parpool; end
-        % DataQueue requires R2017a+ 
-        D = [];
-        try
-            D = parallel.pool.DataQueue;
-            afterEach(D, @(~) tmfc_progress('tick'));                     
+% Create masks for subjects with missing final masks
+%--------------------------------------------------------------------------
+sub_list = find(create_masks);
+nJobs = numel(sub_list);
+
+% Select computational mode
+nW = 1;
+if nJobs > 1
+    [nAvailable,p] = tmfc_parallel_pool(options,false);
+    if nAvailable > 1
+        % Check the remaining computational workload
+        need_segmentation = any(~cellfun(@isempty,batch(sub_list)));
+        % Check whether intermediate tissue masks need to be created
+        intermediate_masks = {'Skull_stripped_T1.nii', ...
+            'Whole_brain_mask.nii', ...
+            'GM_mask.nii', ...
+            'WM_mask.nii', ...
+            'CSF_mask.nii'};
+        need_intermediate_masks = false;
+        for kSub = 1:nJobs
+            iSub = sub_list(kSub);
+            for kMask = 1:numel(intermediate_masks)
+                if ~exist(fullfile(mask_paths{iSub},intermediate_masks{kMask}),'file')
+                    need_intermediate_masks = true;
+                    break
+                end
+            end
+            if need_intermediate_masks, break; end
         end
-        % Init SPM
-        spmSetup = parallel.pool.Constant(@() init_spm());
-        parfor iSub = 1:jSub % ---- Parallel mode ----
-            spmSetup.Value;
-            spm_jobman('run',batch{iSub});
+        need_WM_CSF = any(any(create_final_masks(sub_list,1:2)));
+        use_parallel = false;
+        if need_segmentation || need_intermediate_masks || need_WM_CSF
+            % Computationally intensive mask creation
+            use_parallel = true;
+        elseif ~native_space
+            % Partial restoration of MNI GM/WB masks
+            if isempty(p)
+                use_parallel = nJobs >= 16;
+            else
+                use_parallel = nJobs >= 8;
+            end
+        end
+        if use_parallel
+            nW = tmfc_parallel_pool(options,true);
+            nW = min(nW,nJobs);
+        end
+    end
+end
+
+% Waitbar
+w = [];
+D = [];
+if showGUI
+    if nJobs == 1
+        w = waitbar(0,'Please wait...','Name','Creating masks');
+        progressCleanup = onCleanup(@() tmfc_close_mask_waitbar(w));
+    else
+        tmfc_progress('init', nJobs, 'Creating masks');
+        progressCleanup = onCleanup(@() tmfc_progress('done'));
+        if nW > 1
+            % DataQueue requires R2017a+
+            try
+                D = parallel.pool.DataQueue;
+                afterEach(D, @(~) tmfc_progress('tick'));
+            catch
+                D = [];
+            end
+        end
+    end
+end
+
+if nW > 1
+    % Init SPM
+    spmSetup = parallel.pool.Constant(@() init_spm());
+    parfor (jSub = 1:nJobs,nW) % ---- Parallel mode ----
+        spmSetup.Value;
+        iSub = sub_list(jSub);
+        tmfc_create_subject_masks(iSub,batch{iSub},SPM_paths{iSub},ref_paths{iSub}, ...
+            mask_paths{iSub},anat_copy_paths{iSub},forward_field{iSub},inverse_field{iSub}, ...
+            bias_corrected{iSub},GM{iSub},WM{iSub},CSF{iSub},options,native_space,tmfc_dir, ...
+            masks,mask_fields,create_final_masks,[]);
+        if ~isempty(D)
             try, send(D,[]); end % Update waitbar
         end
-    else
-        for iSub = 1:jSub    % ---- Serial mode ----
-            spm_jobman('run',batch{iSub});
+    end
+else
+    for jSub = 1:nJobs    % ---- Serial mode ----
+        iSub = sub_list(jSub);
+        tmfc_create_subject_masks(iSub,batch{iSub},SPM_paths{iSub},ref_paths{iSub}, ...
+            mask_paths{iSub},anat_copy_paths{iSub},forward_field{iSub},inverse_field{iSub}, ...
+            bias_corrected{iSub},GM{iSub},WM{iSub},CSF{iSub},options,native_space,tmfc_dir, ...
+            masks,mask_fields,create_final_masks,w);
+        if showGUI && nJobs > 1
             tmfc_progress('tick'); % Update waitbar
         end
     end
-    try tmfc_progress('done'); end % Close waitbar
 end
-clear batch
+end
+
+% Create masks for one subject
+%--------------------------------------------------------------------------
+function tmfc_create_subject_masks(iSub,seg_batch,SPM_path,ref,mask_path,anat_copy_path, ...
+    forward_field,inverse_field,bias_corrected,GM,WM,CSF,options,native_space,tmfc_dir, ...
+    masks,mask_fields,create_final_masks,w)
+
+create_WM = create_final_masks(iSub,1);
+create_CSF = create_final_masks(iSub,2);
+create_GM = create_final_masks(iSub,3);
+create_WB = create_final_masks(iSub,4);
+create_WM_CSF = create_WM | create_CSF;
+
+% Number of stages for a single-subject waitbar
+iStage = 0;
+nStages = double(~isempty(seg_batch)) + 1 + double(create_WM_CSF) + 1;
+if native_space
+    nStages = nStages + 1;
+else
+    nStages = nStages + double(create_WM_CSF) + double(create_GM) + double(create_WB);
+end
+
+% Segment T1 image
+%--------------------------------------------------------------------------
+if ~isempty(seg_batch)
+    iStage = tmfc_mask_stage(w,iStage,nStages,'Segmentation');
+    spm_jobman('run',seg_batch);
+end
 
 % Apply thresholds to tissue probability maps
 %--------------------------------------------------------------------------
-w = waitbar(0,'Please wait...','Name','Applying tissue probability thresholds');
-for iSub = 1:nSub
-    skull_stripped{iSub,1} = fullfile(mask_paths{iSub},'Skull_stripped_T1.nii');
-    WB_mask{iSub,1} = fullfile(mask_paths{iSub},'Whole_brain_mask.nii');
-    GM_mask{iSub,1} = fullfile(mask_paths{iSub},'GM_mask.nii');
-    WM_mask{iSub,1} = fullfile(mask_paths{iSub},'WM_mask.nii');
-    CSF_mask{iSub,1} = fullfile(mask_paths{iSub},'CSF_mask.nii');
-    % Skull-stripped T1
-    if ~exist(skull_stripped{iSub},'file')        
-        input_images{1,1} = bias_corrected{iSub};
-        input_images{2,1} = GM{iSub};
-        input_images{3,1} = WM{iSub};
-        input_images{4,1} = CSF{iSub};
-        spm_imcalc(input_images,skull_stripped{iSub}, ...
-            ['i1.*(((i2>0)+(i3>' num2str(options.WMmask.prob) ')+(i4>' num2str(options.CSFmask.prob) '))>0)'],{0,0,1,4});
-        clear input_images
-    end
-    % Whole-brain binary mask
-    if ~exist(WB_mask{iSub},'file')           
-        input_images{1,1} = GM{iSub};
-        input_images{2,1} = WM{iSub};
-        input_images{3,1} = CSF{iSub};
-        spm_imcalc(input_images,WB_mask{iSub}, ...
-            ['((i1>0)+(i2>' num2str(options.WMmask.prob) ')+(i3>' num2str(options.CSFmask.prob) '))>0'],{0,0,0,2});
-        clear input_images
-    end
-    % GM binary mask
-    if ~exist(GM_mask{iSub},'file')           
-        spm_imcalc(GM{iSub},GM_mask{iSub},['i1>' num2str(options.GMmask.prob)],{0,0,0,2});
-    end
-    % WM binary mask
-    if ~exist(WM_mask{iSub},'file')           
-        spm_imcalc(WM{iSub},WM_mask{iSub},['i1>' num2str(options.WMmask.prob)],{0,0,0,2});
-    end
-    % CSF binary mask 
-    if ~exist(CSF_mask{iSub},'file')             
-        spm_imcalc(CSF{iSub},CSF_mask{iSub},['i1>' num2str(options.CSFmask.prob)],{0,0,0,2});
-    end
-    try; waitbar(iSub/nSub,w,['Subject No. ' num2str(iSub)]); end % Update waitbar
+iStage = tmfc_mask_stage(w,iStage,nStages,'Applying tissue probability thresholds');
+skull_stripped = fullfile(mask_path,'Skull_stripped_T1.nii');
+WB_mask = fullfile(mask_path,'Whole_brain_mask.nii');
+GM_mask = fullfile(mask_path,'GM_mask.nii');
+WM_mask = fullfile(mask_path,'WM_mask.nii');
+CSF_mask = fullfile(mask_path,'CSF_mask.nii');
+% Skull-stripped T1
+if ~exist(skull_stripped,'file')        
+    input_images{1,1} = bias_corrected;
+    input_images{2,1} = GM;
+    input_images{3,1} = WM;
+    input_images{4,1} = CSF;
+    spm_imcalc(input_images,skull_stripped, ...
+        ['i1.*(((i2>0)+(i3>' num2str(options.WMmask.prob) ')+(i4>' num2str(options.CSFmask.prob) '))>0)'],{0,0,1,4});
+    clear input_images
 end
-try, if exist('w','var') && ishghandle(w), close(w); end, end
+% Whole-brain binary mask
+if ~exist(WB_mask,'file')           
+    input_images{1,1} = GM;
+    input_images{2,1} = WM;
+    input_images{3,1} = CSF;
+    spm_imcalc(input_images,WB_mask, ...
+        ['((i1>0)+(i2>' num2str(options.WMmask.prob) ')+(i3>' num2str(options.CSFmask.prob) '))>0'],{0,0,0,2});
+    clear input_images
+end
+% GM binary mask
+if ~exist(GM_mask,'file')           
+    spm_imcalc(GM,GM_mask,['i1>' num2str(options.GMmask.prob)],{0,0,0,2});
+end
+% WM binary mask
+if ~exist(WM_mask,'file')           
+    spm_imcalc(WM,WM_mask,['i1>' num2str(options.WMmask.prob)],{0,0,0,2});
+end
+% CSF binary mask 
+if ~exist(CSF_mask,'file')             
+    spm_imcalc(CSF,CSF_mask,['i1>' num2str(options.CSFmask.prob)],{0,0,0,2});
+end
 
 %==========================================================================
 % Creating WM and CSF masks
 %--------------------------------------------------------------------------
-if sum(options.aCompCor)~=0 || ~strcmpi(options.WM_CSF,'none')
+if create_WM_CSF
+    iStage = tmfc_mask_stage(w,iStage,nStages,'Erosion and dilation of tissue masks');
 
     % Erode WM masks
     %----------------------------------------------------------------------
-    if options.WMmask.erode == 0
-        for iSub = 1:nSub
-            WM_eroded{iSub,1} = fullfile(mask_paths{iSub},'WM_mask_eroded.nii');
-            copyfile(WM_mask{iSub},WM_eroded{iSub,1}); % Erode = 0: WM_mask_eroded is just a copy of WM_mask (no erosion)
-        end
-    else
-        w = waitbar(0,'Please wait...','Name','Erosion of WM masks');
-        for iSub = 1:nSub
-            WM_eroded{iSub,1} = fullfile(mask_paths{iSub},'WM_mask_eroded.nii');
+    if create_WM
+        if options.WMmask.erode == 0
+            WM_eroded = fullfile(mask_path,'WM_mask_eroded.nii');
+            copyfile(WM_mask,WM_eroded); % Erode = 0: WM_mask_eroded is just a copy of WM_mask (no erosion)
+        else
+            WM_eroded = fullfile(mask_path,'WM_mask_eroded.nii');
             if options.WMmask.erode > 0
-                if ~exist(WM_eroded{iSub},'file')
-                    V = spm_vol(WM_mask{iSub});
+                if ~exist(WM_eroded,'file')
+                    V = spm_vol(WM_mask);
                     ima = spm_read_vols(V);
                     for iCycle = 1:options.WMmask.erode
                         ima = spm_erode(ima);
                     end
-                    V.fname = WM_eroded{iSub,1};
+                    V.fname = WM_eroded;
                     spm_write_vol(V,ima);
                     clear V ima
                 end
             end
-            try; waitbar(iSub/nSub,w,['Subject No. ' num2str(iSub)]); end % Update waitbar
         end
-        try, if exist('w','var') && ishghandle(w), close(w); end, end
     end
-    
+
     % Dilate liberal GM mask
     %----------------------------------------------------------------------
-    if options.GMmask.dilate == 0
-        for iSub = 1:nSub
-            GM_dilated{iSub,1} = GM_mask{iSub};
-        end
-    else
-        w = waitbar(0,'Please wait...','Name','Dilation of GM masks');
-        for iSub = 1:nSub
-            GM_dilated{iSub,1} = fullfile(mask_paths{iSub},'GM_mask_dilated.nii');
+    if create_CSF
+        if options.GMmask.dilate == 0
+            GM_dilated = GM_mask;
+        else
+            GM_dilated = fullfile(mask_path,'GM_mask_dilated.nii');
             if options.GMmask.dilate > 0
-                if ~exist(GM_dilated{iSub},'file')
-                    V = spm_vol(GM_mask{iSub});
+                if ~exist(GM_dilated,'file')
+                    V = spm_vol(GM_mask);
                     ima = spm_read_vols(V);
                     for iCycle = 1:options.GMmask.dilate
                         ima = spm_dilate(ima);
                     end
-                    V.fname = GM_dilated{iSub,1};
+                    V.fname = GM_dilated;
                     spm_write_vol(V,ima);
                     clear V ima
                 end
             end
-            try; waitbar(iSub/nSub,w,['Subject No. ' num2str(iSub)]); end % Update waitbar
         end
-        try, if exist('w','var') && ishghandle(w), close(w); end, end
     end
-    
+
     % Subtract dilated GM masks from CSF mask
     %----------------------------------------------------------------------
-    w = waitbar(0,'Please wait...','Name','Subtract dilated GM masks from CSF masks');
-    for iSub = 1:nSub
-        CSF_mask_GM_removed{iSub,1} = fullfile(mask_paths{iSub},'CSF_mask_GM_removed.nii');
-        if ~exist(CSF_mask_GM_removed{iSub},'file')        
-            input_images{1,1} = CSF_mask{iSub};
-            input_images{2,1} = GM_dilated{iSub};
-            spm_imcalc(input_images,CSF_mask_GM_removed{iSub},'(i1-i2)>0',{0,0,0,2});
+    if create_CSF
+        CSF_mask_GM_removed = fullfile(mask_path,'CSF_mask_GM_removed.nii');
+        if ~exist(CSF_mask_GM_removed,'file')        
+            input_images{1,1} = CSF_mask;
+            input_images{2,1} = GM_dilated;
+            spm_imcalc(input_images,CSF_mask_GM_removed,'(i1-i2)>0',{0,0,0,2});
             clear input_images
         end
-        try; waitbar(iSub/nSub,w,['Subject No. ' num2str(iSub)]); end % Update waitbar
     end
-    try, if exist('w','var') && ishghandle(w), close(w); end, end
-    
+
     % Erode CSF masks
     %----------------------------------------------------------------------
-    if options.CSFmask.erode == 0
-        for iSub = 1:nSub
-            CSF_eroded{iSub,1} = fullfile(mask_paths{iSub},'CSF_mask_eroded.nii');
-            copyfile(CSF_mask_GM_removed{iSub},CSF_eroded{iSub,1}); % Erode = 0: CSF_mask_eroded is just a copy of CSF_mask_GM_removed (no erosion)
-        end
-    else
-        w = waitbar(0,'Please wait...','Name','Erosion of CSF masks');
-        for iSub = 1:nSub
-            CSF_eroded{iSub,1} = fullfile(mask_paths{iSub},'CSF_mask_eroded.nii');
+    if create_CSF
+        if options.CSFmask.erode == 0
+            CSF_eroded = fullfile(mask_path,'CSF_mask_eroded.nii');
+            copyfile(CSF_mask_GM_removed,CSF_eroded); % Erode = 0: CSF_mask_eroded is just a copy of CSF_mask_GM_removed (no erosion)
+        else
+            CSF_eroded = fullfile(mask_path,'CSF_mask_eroded.nii');
             if options.CSFmask.erode > 0
-                if ~exist(CSF_eroded{iSub},'file')
-                    V = spm_vol(CSF_mask_GM_removed{iSub});
+                if ~exist(CSF_eroded,'file')
+                    V = spm_vol(CSF_mask_GM_removed);
                     ima = spm_read_vols(V);
                     for iCycle = 1:options.CSFmask.erode
                         ima = spm_erode(ima);
                     end
-                    V.fname = CSF_eroded{iSub,1};
+                    V.fname = CSF_eroded;
                     spm_write_vol(V,ima);
                     clear V ima
                 end
             end
-            try; waitbar(iSub/nSub,w,['Subject No. ' num2str(iSub)]); end % Update waitbar
         end
-        try, if exist('w','var') && ishghandle(w), close(w); end, end
     end
-    
+end
+
+% Resample native masks to the individual functional grid
+%--------------------------------------------------------------------------
+if native_space
+    iStage = tmfc_mask_stage(w,iStage,nStages,'Creating native masks');
+    native_job.ref = ref;
+    native_job.mask = fullfile(fileparts(SPM_path),'mask.nii');
+    native_job.folder = mask_path;
+    native_job.anat = anat_copy_path;
+    native_job.forward = forward_field;
+    native_job.inverse = inverse_field;
+    native_job.skull_stripped = skull_stripped;
+    native_job.create = create_final_masks(iSub,:);
+    native_job.tissue = cell(1,4);
+    native_job.final = cell(1,4);
+    if create_WM, native_job.tissue{1} = WM_eroded; end
+    if create_CSF, native_job.tissue{2} = CSF_eroded; end
+    if create_GM, native_job.tissue{3} = GM_mask; end
+    if create_WB, native_job.tissue{4} = WB_mask; end
+    for iMask = find(native_job.create)
+        native_job.final{iMask} = masks.(mask_fields{iMask}){iSub};
+    end
+    tmfc_create_native_masks(native_job,tmfc_dir);
+    iStage = tmfc_mask_stage(w,iStage,nStages,'Checking final masks');
+    tmfc_check_nonempty_masks(masks,mask_fields,create_final_masks,iSub);
+    return
+end
+
+if create_WM_CSF
     % Normalization and resampling to fMRI resolution
     %----------------------------------------------------------------------
-    jSub = 0;
-    for iSub = 1:nSub
-        V = spm_vol(func_paths(iSub).fname{1});
-        [BB,vx] = spm_get_bbox(V);
-        vx = abs(vx);
-        coreg = 0;
-        wWM_eroded{iSub,1} = fullfile(mask_paths{iSub},   'w_WM_mask_eroded.nii');
-        wCSF_eroded{iSub,1} = fullfile(mask_paths{iSub},  'w_CSF_mask_eroded.nii');
-        wskull_stripped{iSub} = fullfile(mask_paths{iSub},'w_Skull_stripped_T1.nii');
-        if ~exist(wWM_eroded{iSub},'file') || ~exist(wCSF_eroded{iSub},'file') || ~exist(wskull_stripped{iSub},'file')
-            matlabbatch{1}.spm.spatial.normalise.write.subj.def = forward_field(iSub);
-            matlabbatch{1}.spm.spatial.normalise.write.subj.resample{1,1} = WM_eroded{iSub};
-            matlabbatch{1}.spm.spatial.normalise.write.subj.resample{2,1} = CSF_eroded{iSub};
-            if ~exist(wskull_stripped{iSub},'file')
-                matlabbatch{1}.spm.spatial.normalise.write.subj.resample{3,1} = skull_stripped{iSub};
-                coreg = 1;
-            end
-            matlabbatch{1}.spm.spatial.normalise.write.woptions.bb = BB;
-            matlabbatch{1}.spm.spatial.normalise.write.woptions.vox = vx;
-            matlabbatch{1}.spm.spatial.normalise.write.woptions.interp = 4;
-            matlabbatch{1}.spm.spatial.normalise.write.woptions.prefix = 'w_';
-            matlabbatch{2}.spm.spatial.coreg.write.ref{1,1} = func_paths(iSub).fname{1};
-            matlabbatch{2}.spm.spatial.coreg.write.source{1,1} = wWM_eroded{iSub,1};
-            matlabbatch{2}.spm.spatial.coreg.write.source{2,1} = wCSF_eroded{iSub,1};
-            if coreg == 1
-                matlabbatch{2}.spm.spatial.coreg.write.source{3,1} = wskull_stripped{iSub};
-            end
-            matlabbatch{2}.spm.spatial.coreg.write.roptions.interp = 4;
-            matlabbatch{2}.spm.spatial.coreg.write.roptions.wrap = [0 0 0];
-            matlabbatch{2}.spm.spatial.coreg.write.roptions.mask = 0;
-            matlabbatch{2}.spm.spatial.coreg.write.roptions.prefix = 'r';
-            jSub = jSub + 1;
-            batch{jSub} = matlabbatch;
-            clear matlabbatch
-        end
-        wWM_eroded{iSub,1} = fullfile(mask_paths{iSub},   'rw_WM_mask_eroded.nii');
-        wCSF_eroded{iSub,1} = fullfile(mask_paths{iSub},  'rw_CSF_mask_eroded.nii');
-        wskull_stripped{iSub} = fullfile(mask_paths{iSub},'rw_Skull_stripped_T1.nii');
-        clear V BB vx coreg
+    iStage = tmfc_mask_stage(w,iStage,nStages,'Normalization: WM and CSF masks');
+    V = spm_vol(ref);
+    [BB,vx] = spm_get_bbox(V);
+    vx = abs(vx);
+    wWM_eroded = fullfile(mask_path,   'w_WM_mask_eroded.nii');
+    wCSF_eroded = fullfile(mask_path,  'w_CSF_mask_eroded.nii');
+    wskull_stripped = fullfile(mask_path,'w_Skull_stripped_T1.nii');
+    matlabbatch{1}.spm.spatial.normalise.write.subj.def = {forward_field};
+    source = {}; warped = {};
+    if create_WM
+        source{end+1,1} = WM_eroded;
+        warped{end+1,1} = wWM_eroded;
     end
-    
-    if jSub == 1
-        spm_jobman('run',batch{1});
-    elseif jSub > 1
-        % Waitbar
-        tmfc_progress('init', jSub, 'Normalization: WM and CSF masks');
-        % Parallel mode, PCT only 
-        if options.parallel == 1 && hasPCT
-            % Init parpool
-            if isempty(gcp('nocreate')), parpool; end
-            % DataQueue requires R2017a+ 
-            D = [];
-            try
-                D = parallel.pool.DataQueue;
-                afterEach(D, @(~) tmfc_progress('tick'));                     
-            end
-            % Init SPM
-            spmSetup = parallel.pool.Constant(@() init_spm());
-            parfor iSub = 1:jSub % ---- Parallel mode ----
-                spmSetup.Value;
-                spm_jobman('run',batch{iSub});
-                try; send(D,[]); end % Update waitbar
-            end
-        else
-            for iSub = 1:jSub    % ---- Serial mode ----
-                spm_jobman('run',batch{iSub});
-                tmfc_progress('tick'); % Update waitbar
-            end
-        end
-        try tmfc_progress('done'); end % Close waitbar
+    if create_CSF
+        source{end+1,1} = CSF_eroded;
+        warped{end+1,1} = wCSF_eroded;
     end
-    clear batch
-    
+    if ~exist(wskull_stripped,'file') || ~exist(fullfile(mask_path,'rw_Skull_stripped_T1.nii'),'file')
+        source{end+1,1} = skull_stripped;
+        warped{end+1,1} = wskull_stripped;
+    end
+    matlabbatch{1}.spm.spatial.normalise.write.subj.resample = source;
+    matlabbatch{1}.spm.spatial.normalise.write.woptions.bb = BB;
+    matlabbatch{1}.spm.spatial.normalise.write.woptions.vox = vx;
+    matlabbatch{1}.spm.spatial.normalise.write.woptions.interp = 4;
+    matlabbatch{1}.spm.spatial.normalise.write.woptions.prefix = 'w_';
+    matlabbatch{2}.spm.spatial.coreg.write.ref{1,1} = ref;
+    matlabbatch{2}.spm.spatial.coreg.write.source = warped;
+    matlabbatch{2}.spm.spatial.coreg.write.roptions.interp = 4;
+    matlabbatch{2}.spm.spatial.coreg.write.roptions.wrap = [0 0 0];
+    matlabbatch{2}.spm.spatial.coreg.write.roptions.mask = 0;
+    matlabbatch{2}.spm.spatial.coreg.write.roptions.prefix = 'r';
+    spm_jobman('run',matlabbatch);
+    clear matlabbatch
+    wWM_eroded = fullfile(mask_path,   'rw_WM_mask_eroded.nii');
+    wCSF_eroded = fullfile(mask_path,  'rw_CSF_mask_eroded.nii');
+    wskull_stripped = fullfile(mask_path,'rw_Skull_stripped_T1.nii');
+    clear V BB vx source warped
+
     % Remove brainstem voxels from WM mask and apply implicit SPM mask
     %----------------------------------------------------------------------
-    w = waitbar(0,'Please wait...','Name','Removing brainstem from WM masks');
-    for iSub = 1:nSub
-        wWM_eroded_final{iSub,1} = fullfile(mask_paths{iSub},'rw_WM_mask_eroded_no_brainstem.nii');
-        if ~exist(wWM_eroded_final{iSub},'file')  
-            SPM = load(SPM_paths{iSub}).SPM;
-            input_images{1,1} = wWM_eroded{iSub};
-            input_images{2,1} = fullfile(tmfc_dir,'functions','masks','Harvard_Oxford_Brainstem_mask.nii');
-            input_images{3,1} = fullfile(SPM.swd,SPM.VM.fname); 
-            spm_imcalc(input_images,wWM_eroded_final{iSub},'(i1-i2).*i3>0.5',{0,0,0,2});
-            clear input_images SPM
-        end
-        try; waitbar(iSub/nSub,w,['Subject No. ' num2str(iSub)]); end % Update waitbar
-    end
-    try, if exist('w','var') && ishghandle(w), close(w); end, end
-    
-    % Remove non-ventricle voxels from CSF masks and apply the implicit SPM mask
-    %----------------------------------------------------------------------
-    w = waitbar(0,'Please wait...','Name','Removing non-ventricle voxels from CSF masks');
-    for iSub = 1:nSub
-        wCSF_eroded_final{iSub,1} = fullfile(mask_paths{iSub},'rw_CSF_mask_eroded_only_ventricles.nii');
-        if ~exist(wCSF_eroded_final{iSub},'file')
-            SPM = load(SPM_paths{iSub}).SPM;
-            input_images{1,1} = wCSF_eroded{iSub};
-            input_images{2,1} = fullfile(tmfc_dir,'functions','masks','ALVIN_mask.nii');
-            input_images{3,1} = fullfile(SPM.swd,SPM.VM.fname); 
-            spm_imcalc(input_images,wCSF_eroded_final{iSub},'(i1.*(i2>50).*i3)>0.5',{0,0,0,2});
-            clear input_images SPM
-        end
-        try; waitbar(iSub/nSub,w,['Subject No. ' num2str(iSub)]); end % Update waitbar
+    if create_WM
+        wWM_eroded_final = fullfile(mask_path,'rw_WM_mask_eroded_no_brainstem.nii');
+        SPM = load(SPM_path).SPM;
+        input_images{1,1} = wWM_eroded;
+        input_images{2,1} = fullfile(tmfc_dir,'functions','masks','Harvard_Oxford_Brainstem_mask.nii');
+        input_images{3,1} = fullfile(SPM.swd,SPM.VM.fname); 
+        spm_imcalc(input_images,wWM_eroded_final,'(i1-i2).*i3>0.5',{0,0,0,2});
+        clear input_images SPM
     end
 
-    % Save paths
+    % Remove non-ventricle voxels from CSF masks and apply the implicit SPM mask
     %----------------------------------------------------------------------
-    masks.WM = wWM_eroded_final;
-    masks.CSF = wCSF_eroded_final;
-    try, if exist('w','var') && ishghandle(w), close(w); end, end
+    if create_CSF
+        wCSF_eroded_final = fullfile(mask_path,'rw_CSF_mask_eroded_only_ventricles.nii');
+        SPM = load(SPM_path).SPM;
+        input_images{1,1} = wCSF_eroded;
+        input_images{2,1} = fullfile(tmfc_dir,'functions','masks','ALVIN_mask.nii');
+        input_images{3,1} = fullfile(SPM.swd,SPM.VM.fname); 
+        spm_imcalc(input_images,wCSF_eroded_final,'(i1.*(i2>50).*i3)>0.5',{0,0,0,2});
+        clear input_images SPM
+    end
 end
 
 %==========================================================================
 % Creating GM masks
 %--------------------------------------------------------------------------
-if options.DVARS == 1
+if create_GM
 
     % Normalization and resampling to fMRI resolution
     %----------------------------------------------------------------------
-    jSub = 0;
-    for iSub = 1:nSub
-        V = spm_vol(func_paths(iSub).fname{1});
-        [BB,vx] = spm_get_bbox(V);
-        vx = abs(vx);
-        coreg = 0;
-        wGM_mask{iSub,1} = fullfile(mask_paths{iSub},     'w_GM_mask.nii');
-        wskull_stripped{iSub} = fullfile(mask_paths{iSub},'w_Skull_stripped_T1.nii');
-        if ~exist(wGM_mask{iSub},'file') || ~exist(wskull_stripped{iSub},'file')
-            SPM = load(SPM_paths{iSub}).SPM;
-            matlabbatch{1}.spm.spatial.normalise.write.subj.def = forward_field(iSub);
-            matlabbatch{1}.spm.spatial.normalise.write.subj.resample{1,1} = GM_mask{iSub};
-            if ~exist(wskull_stripped{iSub},'file')
-                matlabbatch{1}.spm.spatial.normalise.write.subj.resample{2,1} = skull_stripped{iSub};
-                coreg = 1;
-            end
-            matlabbatch{1}.spm.spatial.normalise.write.woptions.bb = BB;
-            matlabbatch{1}.spm.spatial.normalise.write.woptions.vox = vx;
-            matlabbatch{1}.spm.spatial.normalise.write.woptions.interp = 4;
-            matlabbatch{1}.spm.spatial.normalise.write.woptions.prefix = 'w_';
-            matlabbatch{2}.spm.spatial.coreg.write.ref{1,1} = func_paths(iSub).fname{1};
-            matlabbatch{2}.spm.spatial.coreg.write.source{1,1} = wGM_mask{iSub,1};
-            if coreg == 1
-                matlabbatch{2}.spm.spatial.coreg.write.source{2,1} = wskull_stripped{iSub};
-            end
-            matlabbatch{2}.spm.spatial.coreg.write.roptions.interp = 4;
-            matlabbatch{2}.spm.spatial.coreg.write.roptions.wrap = [0 0 0];
-            matlabbatch{2}.spm.spatial.coreg.write.roptions.mask = 0;
-            matlabbatch{2}.spm.spatial.coreg.write.roptions.prefix = 'r';
-            wGM_mask{iSub,1} = fullfile(mask_paths{iSub},     'rw_GM_mask.nii');
-            matlabbatch{3}.spm.util.imcalc.input{1,1} = wGM_mask{iSub};
-            matlabbatch{3}.spm.util.imcalc.input{2,1} = fullfile(SPM.swd,SPM.VM.fname); 
-            matlabbatch{3}.spm.util.imcalc.output = 'rw_GM_mask';
-            matlabbatch{3}.spm.util.imcalc.outdir = mask_paths(iSub);
-            matlabbatch{3}.spm.util.imcalc.expression = '(i1.*i2)>0.5';
-            matlabbatch{3}.spm.util.imcalc.var = struct('name', {}, 'value', {});
-            matlabbatch{3}.spm.util.imcalc.options.dmtx = 0;
-            matlabbatch{3}.spm.util.imcalc.options.mask = 0;
-            matlabbatch{3}.spm.util.imcalc.options.interp = 0;
-            matlabbatch{3}.spm.util.imcalc.options.dtype = 2;
-            jSub = jSub + 1;
-            batch{jSub} = matlabbatch;
-            clear matlabbatch SPM
-        end
-        wGM_mask{iSub,1} = fullfile(mask_paths{iSub},     'rw_GM_mask.nii');
-        wskull_stripped{iSub} = fullfile(mask_paths{iSub},'rw_Skull_stripped_T1.nii');
-        clear V BB vx coreg
+    iStage = tmfc_mask_stage(w,iStage,nStages,'Creating GM masks');
+    V = spm_vol(ref);
+    [BB,vx] = spm_get_bbox(V);
+    vx = abs(vx);
+    coreg = 0;
+    wGM_mask = fullfile(mask_path,     'w_GM_mask.nii');
+    wskull_stripped = fullfile(mask_path,'w_Skull_stripped_T1.nii');
+    SPM = load(SPM_path).SPM;
+    matlabbatch{1}.spm.spatial.normalise.write.subj.def = {forward_field};
+    matlabbatch{1}.spm.spatial.normalise.write.subj.resample{1,1} = GM_mask;
+    if ~exist(wskull_stripped,'file') || ~exist(fullfile(mask_path,'rw_Skull_stripped_T1.nii'),'file')
+        matlabbatch{1}.spm.spatial.normalise.write.subj.resample{2,1} = skull_stripped;
+        coreg = 1;
     end
-
-    if jSub == 1
-        spm_jobman('run',batch{1});
-    elseif jSub > 1
-        % Waitbar
-        tmfc_progress('init', jSub, 'Creating GM masks');
-        % Parallel mode, PCT only 
-        if options.parallel == 1 && hasPCT
-            % Init parpool
-            if isempty(gcp('nocreate')), parpool; end
-            % DataQueue requires R2017a+ 
-            D = [];
-            try
-                D = parallel.pool.DataQueue;
-                afterEach(D, @(~) tmfc_progress('tick'));                     
-            end
-            % Init SPM
-            spmSetup = parallel.pool.Constant(@() init_spm());
-            parfor iSub = 1:jSub % ---- Parallel mode ----
-                spmSetup.Value;
-                spm_jobman('run',batch{iSub});
-                try; send(D,[]); end % Update waitbar
-            end
-        else
-            for iSub = 1:jSub    % ---- Serial mode ----
-                spm_jobman('run',batch{iSub});
-                tmfc_progress('tick'); % Update waitbar
-            end
-        end
-        try tmfc_progress('done'); end % Close waitbar
+    matlabbatch{1}.spm.spatial.normalise.write.woptions.bb = BB;
+    matlabbatch{1}.spm.spatial.normalise.write.woptions.vox = vx;
+    matlabbatch{1}.spm.spatial.normalise.write.woptions.interp = 4;
+    matlabbatch{1}.spm.spatial.normalise.write.woptions.prefix = 'w_';
+    matlabbatch{2}.spm.spatial.coreg.write.ref{1,1} = ref;
+    matlabbatch{2}.spm.spatial.coreg.write.source{1,1} = wGM_mask;
+    if coreg == 1
+        matlabbatch{2}.spm.spatial.coreg.write.source{2,1} = wskull_stripped;
     end
-    clear batch
-
-    % Save paths
-    %----------------------------------------------------------------------
-    masks.GM = wGM_mask;
+    matlabbatch{2}.spm.spatial.coreg.write.roptions.interp = 4;
+    matlabbatch{2}.spm.spatial.coreg.write.roptions.wrap = [0 0 0];
+    matlabbatch{2}.spm.spatial.coreg.write.roptions.mask = 0;
+    matlabbatch{2}.spm.spatial.coreg.write.roptions.prefix = 'r';
+    wGM_mask = fullfile(mask_path,     'rw_GM_mask.nii');
+    matlabbatch{3}.spm.util.imcalc.input{1,1} = wGM_mask;
+    matlabbatch{3}.spm.util.imcalc.input{2,1} = fullfile(SPM.swd,SPM.VM.fname); 
+    matlabbatch{3}.spm.util.imcalc.output = 'rw_GM_mask';
+    matlabbatch{3}.spm.util.imcalc.outdir = {mask_path};
+    matlabbatch{3}.spm.util.imcalc.expression = '(i1.*i2)>0.5';
+    matlabbatch{3}.spm.util.imcalc.var = struct('name', {}, 'value', {});
+    matlabbatch{3}.spm.util.imcalc.options.dmtx = 0;
+    matlabbatch{3}.spm.util.imcalc.options.mask = 0;
+    matlabbatch{3}.spm.util.imcalc.options.interp = 0;
+    matlabbatch{3}.spm.util.imcalc.options.dtype = 2;
+    spm_jobman('run',matlabbatch);
+    clear matlabbatch SPM
+    wGM_mask = fullfile(mask_path,     'rw_GM_mask.nii');
+    wskull_stripped = fullfile(mask_path,'rw_Skull_stripped_T1.nii');
+    clear V BB vx coreg
 end
 
 %==========================================================================
 % Creating whole-brain masks
 %--------------------------------------------------------------------------
-if ~strcmpi(options.GSR,'none')
+if create_WB
 
     % Normalization and resampling to fMRI resolution
     %----------------------------------------------------------------------
-    jSub = 0;
-    for iSub = 1:nSub
-        V = spm_vol(func_paths(iSub).fname{1});
-        [BB,vx] = spm_get_bbox(V);
-        vx = abs(vx);
-        coreg = 0;
-        wWB_mask{iSub,1} = fullfile(mask_paths{iSub},     'w_Whole_brain_mask.nii');
-        wskull_stripped{iSub} = fullfile(mask_paths{iSub},'w_Skull_stripped_T1.nii');
-        if ~exist(wWB_mask{iSub},'file') || ~exist(wskull_stripped{iSub},'file')
-            SPM = load(SPM_paths{iSub}).SPM;
-            matlabbatch{1}.spm.spatial.normalise.write.subj.def = forward_field(iSub);
-            matlabbatch{1}.spm.spatial.normalise.write.subj.resample{1,1} = WB_mask{iSub};
-            if ~exist(wskull_stripped{iSub},'file')
-                matlabbatch{1}.spm.spatial.normalise.write.subj.resample{2,1} = skull_stripped{iSub};
-                coreg = 1;
-            end
-            matlabbatch{1}.spm.spatial.normalise.write.woptions.bb = BB;
-            matlabbatch{1}.spm.spatial.normalise.write.woptions.vox = vx;
-            matlabbatch{1}.spm.spatial.normalise.write.woptions.interp = 4;
-            matlabbatch{1}.spm.spatial.normalise.write.woptions.prefix = 'w_';
-            matlabbatch{2}.spm.spatial.coreg.write.ref{1,1} = func_paths(iSub).fname{1};
-            matlabbatch{2}.spm.spatial.coreg.write.source{1,1} = wWB_mask{iSub,1};
-            if coreg == 1
-                matlabbatch{2}.spm.spatial.coreg.write.source{2,1} = wskull_stripped{iSub};
-            end
-            matlabbatch{2}.spm.spatial.coreg.write.roptions.interp = 4;
-            matlabbatch{2}.spm.spatial.coreg.write.roptions.wrap = [0 0 0];
-            matlabbatch{2}.spm.spatial.coreg.write.roptions.mask = 0;
-            matlabbatch{2}.spm.spatial.coreg.write.roptions.prefix = 'r';
-            wWB_mask{iSub,1} = fullfile(mask_paths{iSub},     'rw_Whole_brain_mask.nii');
-            matlabbatch{3}.spm.util.imcalc.input{1,1} = wWB_mask{iSub};
-            matlabbatch{3}.spm.util.imcalc.input{2,1} = fullfile(SPM.swd,SPM.VM.fname); 
-            matlabbatch{3}.spm.util.imcalc.output = 'rw_Whole_brain_mask';
-            matlabbatch{3}.spm.util.imcalc.outdir = mask_paths(iSub);
-            matlabbatch{3}.spm.util.imcalc.expression = '(i1.*i2)>0.5';
-            matlabbatch{3}.spm.util.imcalc.var = struct('name', {}, 'value', {});
-            matlabbatch{3}.spm.util.imcalc.options.dmtx = 0;
-            matlabbatch{3}.spm.util.imcalc.options.mask = 0;
-            matlabbatch{3}.spm.util.imcalc.options.interp = 0;
-            matlabbatch{3}.spm.util.imcalc.options.dtype = 2;
-            jSub = jSub + 1;
-            batch{jSub} = matlabbatch;
-            clear matlabbatch SPM
-        end
-        wWB_mask{iSub,1} = fullfile(mask_paths{iSub},     'rw_Whole_brain_mask.nii');
-        wskull_stripped{iSub} = fullfile(mask_paths{iSub},'rw_Skull_stripped_T1.nii');
-        clear V BB vx
+    iStage = tmfc_mask_stage(w,iStage,nStages,'Creating whole-brain masks');
+    V = spm_vol(ref);
+    [BB,vx] = spm_get_bbox(V);
+    vx = abs(vx);
+    coreg = 0;
+    wWB_mask = fullfile(mask_path,     'w_Whole_brain_mask.nii');
+    wskull_stripped = fullfile(mask_path,'w_Skull_stripped_T1.nii');
+    SPM = load(SPM_path).SPM;
+    matlabbatch{1}.spm.spatial.normalise.write.subj.def = {forward_field};
+    matlabbatch{1}.spm.spatial.normalise.write.subj.resample{1,1} = WB_mask;
+    if ~exist(wskull_stripped,'file') || ~exist(fullfile(mask_path,'rw_Skull_stripped_T1.nii'),'file')
+        matlabbatch{1}.spm.spatial.normalise.write.subj.resample{2,1} = skull_stripped;
+        coreg = 1;
+    end
+    matlabbatch{1}.spm.spatial.normalise.write.woptions.bb = BB;
+    matlabbatch{1}.spm.spatial.normalise.write.woptions.vox = vx;
+    matlabbatch{1}.spm.spatial.normalise.write.woptions.interp = 4;
+    matlabbatch{1}.spm.spatial.normalise.write.woptions.prefix = 'w_';
+    matlabbatch{2}.spm.spatial.coreg.write.ref{1,1} = ref;
+    matlabbatch{2}.spm.spatial.coreg.write.source{1,1} = wWB_mask;
+    if coreg == 1
+        matlabbatch{2}.spm.spatial.coreg.write.source{2,1} = wskull_stripped;
+    end
+    matlabbatch{2}.spm.spatial.coreg.write.roptions.interp = 4;
+    matlabbatch{2}.spm.spatial.coreg.write.roptions.wrap = [0 0 0];
+    matlabbatch{2}.spm.spatial.coreg.write.roptions.mask = 0;
+    matlabbatch{2}.spm.spatial.coreg.write.roptions.prefix = 'r';
+    wWB_mask = fullfile(mask_path,     'rw_Whole_brain_mask.nii');
+    matlabbatch{3}.spm.util.imcalc.input{1,1} = wWB_mask;
+    matlabbatch{3}.spm.util.imcalc.input{2,1} = fullfile(SPM.swd,SPM.VM.fname); 
+    matlabbatch{3}.spm.util.imcalc.output = 'rw_Whole_brain_mask';
+    matlabbatch{3}.spm.util.imcalc.outdir = {mask_path};
+    matlabbatch{3}.spm.util.imcalc.expression = '(i1.*i2)>0.5';
+    matlabbatch{3}.spm.util.imcalc.var = struct('name', {}, 'value', {});
+    matlabbatch{3}.spm.util.imcalc.options.dmtx = 0;
+    matlabbatch{3}.spm.util.imcalc.options.mask = 0;
+    matlabbatch{3}.spm.util.imcalc.options.interp = 0;
+    matlabbatch{3}.spm.util.imcalc.options.dtype = 2;
+    spm_jobman('run',matlabbatch);
+    clear matlabbatch SPM
+    wWB_mask = fullfile(mask_path,     'rw_Whole_brain_mask.nii');
+    wskull_stripped = fullfile(mask_path,'rw_Skull_stripped_T1.nii');
+    clear V BB vx
+end
+
+iStage = tmfc_mask_stage(w,iStage,nStages,'Checking final masks');
+tmfc_check_nonempty_masks(masks,mask_fields,create_final_masks,iSub);
+end
+
+% Update single-subject waitbar
+%--------------------------------------------------------------------------
+function iStage = tmfc_mask_stage(w,iStage,nStages,stage)
+if ~isempty(w)
+    try
+        set(w,'Name',stage);
+        waitbar(iStage/nStages,w,stage);
+    end
+end
+iStage = iStage + 1;
+end
+
+% Close single-subject waitbar
+%--------------------------------------------------------------------------
+function tmfc_close_mask_waitbar(w)
+try, if ishghandle(w), close(w); end, end
+end
+
+% Create native masks for one subject
+%--------------------------------------------------------------------------
+function tmfc_create_native_masks(native_job,tmfc_dir)
+
+ref = native_job.ref;
+mask = native_job.mask;
+folder = native_job.folder;
+create = native_job.create;
+
+spm_imcalc({ref; native_job.skull_stripped},fullfile(folder,'r_Skull_stripped_T1.nii'),'i2',{0,0,1,16});
+
+if any(create(1:2))
+    [def_dir,def_name] = fileparts(native_job.forward);
+    cached_inverse = fullfile(def_dir,['i' def_name '.nii']);
+    if exist(native_job.inverse,'file')
+        inverse = native_job.inverse;
+    elseif exist(cached_inverse,'file')
+        inverse = cached_inverse;
+    else
+        % Invert the forward field on the structural image grid
+        job = struct;
+        job.comp{1}.inv.comp{1}.def = {native_job.forward};
+        job.comp{1}.inv.space = {native_job.anat};
+        job.out{1}.savedef.ofname = 'inverse';
+        job.out{1}.savedef.savedir.saveusr = {folder};
+        out = spm_deformations(job);
+        movefile(out.def{1},cached_inverse,'f');
+        inverse = cached_inverse;
     end
 
-    if jSub == 1
-        spm_jobman('run',batch{1});
-    elseif jSub > 1
-        % Waitbar
-        tmfc_progress('init', jSub, 'Creating whole-brain masks');
-        % Parallel mode, PCT only 
-        if options.parallel == 1 && hasPCT
-            % Init parpool
-            if isempty(gcp('nocreate')), parpool; end
-            % DataQueue requires R2017a+ 
-            D = [];
-            try
-                D = parallel.pool.DataQueue;
-                afterEach(D, @(~) tmfc_progress('tick'));                     
-            end
-            % Init SPM
-            spmSetup = parallel.pool.Constant(@() init_spm());
-            parfor iSub = 1:jSub % ---- Parallel mode ----
-                spmSetup.Value;
-                spm_jobman('run',batch{iSub});
-                try; send(D,[]); end % Update waitbar
-            end
-        else
-            for iSub = 1:jSub    % ---- Serial mode ----
-                spm_jobman('run',batch{iSub});
-                tmfc_progress('tick'); % Update waitbar
-            end
-        end
-        try tmfc_progress('done'); end % Close waitbar
+    % Warp MNI atlases directly to the structural grid for QC
+    job = struct;
+    job.comp{1}.def = {inverse};
+    N = nifti(inverse);
+    V = spm_vol(native_job.anat);
+    if ~isequal(N.dat.dim(1:3),V.dim) || ~isequal(N.mat,V.mat)
+        job.comp{2}.id.space = {native_job.anat};
     end
-    clear batch
+    clear N V
+    atlas_files = {fullfile(tmfc_dir,'functions','masks','Harvard_Oxford_Brainstem_mask.nii')
+                   fullfile(tmfc_dir,'functions','masks','ALVIN_mask.nii')};
+    job.out{1}.pull.fnames = atlas_files(create(1:2));
+    job.out{1}.pull.savedir.saveusr = {folder};
+    job.out{1}.pull.interp = 0;
+    job.out{1}.pull.mask = 0;
+    job.out{1}.pull.fwhm = [0 0 0];
+    job.out{1}.pull.prefix = 'native_';
+    out_native = spm_deformations(job);
 
-    % Save paths
-    %----------------------------------------------------------------------
-    masks.WB = wWB_mask;
+    % Save high-resolution anatomical masks for QC (without the GLM mask)
+    if create(1)
+        spm_imcalc({native_job.tissue{1}; out_native.warped{1}}, ...
+            fullfile(folder,'WM_mask_eroded_no_brainstem.nii'),'(i1>0).*(i2<0.5)',{0,0,0,2});
+    end
+    if create(2)
+        spm_imcalc({native_job.tissue{2}; out_native.warped{1+double(create(1))}}, ...
+            fullfile(folder,'CSF_mask_eroded_only_ventricles.nii'),'(i1>0).*(i2>50)',{0,0,0,2});
+    end
+
+    % Warp the original MNI atlases directly to the functional grid
+    job.comp{2}.id.space = {mask};
+    job.out{1}.pull.prefix = 'rnative_';
+    out = spm_deformations(job);
+
+    % Create final masks on the functional grid and apply the GLM mask
+    if create(1)
+        spm_imcalc({mask; native_job.tissue{1}; out.warped{1}},native_job.final{1},'(i1>0).*(i2>0).*(i3<0.5)',{0,0,0,2});
+    end
+    if create(2)
+        spm_imcalc({mask; native_job.tissue{2}; out.warped{1+double(create(1))}},native_job.final{2},'(i1>0).*(i2>0).*(i3>50)',{0,0,0,2});
+    end
+end
+if create(3)
+    spm_imcalc({mask; native_job.tissue{3}},native_job.final{3},'(i1>0).*(i2>0)',{0,0,0,2});
+end
+if create(4)
+    spm_imcalc({mask; native_job.tissue{4}},native_job.final{4},'(i1>0).*(i2>0)',{0,0,0,2});
 end
 end
 
@@ -897,15 +1026,12 @@ mask_folder_name = ['[WM' num2str(round(options.WMmask.prob*100)) 'e' num2str(op
 
 end
 
-% Find existing mask directory
+% Reuse compatible final masks from other GLMs
 %--------------------------------------------------------------------------
-function prev_mask_dir = tmfc_find_existing_mask_dir(subject_path,current_SPM_path,mask_folder_name)
-
-prev_mask_dir = '';
+function missing = tmfc_reuse_existing_final_masks(subject_path,current_SPM_path,mask_folder_name,new_mask_dir,mask_names,missing,Vmask,GLM_mask)
 
 current_GLM_dir = fileparts(current_SPM_path);
 current_tmfc_dir = fullfile(current_GLM_dir,'TMFC_denoise');
-
 tmfc_dirs = tmfc_find_dirs_by_name(subject_path,'TMFC_denoise');
 
 for iDir = 1:numel(tmfc_dirs)
@@ -917,10 +1043,38 @@ for iDir = 1:numel(tmfc_dirs)
         continue
     end
 
+    % Exact folder name ensures identical space and mask parameters
     candidate_mask_dir = fullfile(candidate_tmfc_dir,mask_folder_name,'Masks');
+    if ~exist(candidate_mask_dir,'dir')
+        continue
+    end
 
-    if exist(candidate_mask_dir,'dir')
-        prev_mask_dir = candidate_mask_dir;
+    % Final masks must have been restricted to an identical GLM mask
+    candidate_GLM_mask = fullfile(fileparts(candidate_tmfc_dir),'mask.nii');
+    if ~exist(candidate_GLM_mask,'file')
+        continue
+    end
+    try
+        V = spm_vol(candidate_GLM_mask);
+        if numel(V) ~= 1, continue; end
+        [sts, ~] = spm_check_orientations([Vmask; V],false);
+        if ~sts || ~isequal(spm_read_vols(V)>0,GLM_mask)
+            continue
+        end
+    catch
+        continue
+    end
+
+    % Reuse individual masks and continue searching for missing masks
+    for iMask = find(missing)
+        filename = fullfile(candidate_mask_dir,mask_names{iMask});
+        if tmfc_check_existing_final_mask(filename,Vmask,GLM_mask)
+            copyfile(filename,fullfile(new_mask_dir,mask_names{iMask}));
+            missing(iMask) = false;
+        end
+    end
+
+    if ~any(missing)
         return
     end
 end
@@ -968,68 +1122,42 @@ end
 
 end
 
-% Check existing final masks
+% Check existing final mask
 %--------------------------------------------------------------------------
-function mask_ok = tmfc_check_existing_final_masks(prev_mask_dir,options)
+function mask_ok = tmfc_check_existing_final_mask(filename,Vmask,GLM_mask)
 
-mask_ok = true;
-
-need_WM_CSF = sum(options.aCompCor)~=0 || ~strcmpi(options.WM_CSF,'none');
-need_GM     = options.DVARS == 1;
-need_WB     = ~strcmpi(options.GSR,'none');
-
-if need_WM_CSF
-    if ~exist(fullfile(prev_mask_dir,'rw_WM_mask_eroded_no_brainstem.nii'),'file') || ...
-       ~exist(fullfile(prev_mask_dir,'rw_CSF_mask_eroded_only_ventricles.nii'),'file')
-        mask_ok = false;
-        return
-    end
+mask_ok = false;
+if ~exist(filename,'file')
+    return
 end
 
-if need_GM
-    if ~exist(fullfile(prev_mask_dir,'rw_GM_mask.nii'),'file')
-        mask_ok = false;
-        return
-    end
-end
-
-if need_WB
-    if ~exist(fullfile(prev_mask_dir,'rw_Whole_brain_mask.nii'),'file')
-        mask_ok = false;
-        return
-    end
+try
+    V = spm_vol(filename);
+    if numel(V) ~= 1, return; end
+    [sts, ~] = spm_check_orientations([Vmask; V],false);
+    if ~sts, return; end
+    ima = spm_read_vols(V);
+    mask_ok = any(ima(:)>0) && ~any(ima(~GLM_mask)>0);
+catch
+    mask_ok = false;
 end
 
 end
 
-% Copy existing final masks
+
+% Check newly created final masks for empty masks
 %--------------------------------------------------------------------------
-function tmfc_copy_existing_final_masks(prev_mask_dir,new_mask_dir,options)
+function tmfc_check_nonempty_masks(masks,mask_fields,create_final_masks,iSub)
 
-need_WM_CSF = sum(options.aCompCor)~=0 || ~strcmpi(options.WM_CSF,'none');
-need_GM     = options.DVARS == 1;
-need_WB     = ~strcmpi(options.GSR,'none');
-
-if ~exist(new_mask_dir,'dir')
-    mkdir(new_mask_dir);
-end
-
-if need_WM_CSF
-    copyfile(fullfile(prev_mask_dir,'rw_WM_mask_eroded_no_brainstem.nii'), ...
-             fullfile(new_mask_dir,'rw_WM_mask_eroded_no_brainstem.nii'));
-
-    copyfile(fullfile(prev_mask_dir,'rw_CSF_mask_eroded_only_ventricles.nii'), ...
-             fullfile(new_mask_dir,'rw_CSF_mask_eroded_only_ventricles.nii'));
-end
-
-if need_GM
-    copyfile(fullfile(prev_mask_dir,'rw_GM_mask.nii'), ...
-             fullfile(new_mask_dir,'rw_GM_mask.nii'));
-end
-
-if need_WB
-    copyfile(fullfile(prev_mask_dir,'rw_Whole_brain_mask.nii'), ...
-             fullfile(new_mask_dir,'rw_Whole_brain_mask.nii'));
+for iMask = find(create_final_masks(iSub,:))
+    filename = masks.(mask_fields{iMask}){iSub};
+    ima = spm_read_vols(spm_vol(filename));
+    if ~any(ima(:)>0)
+        error(['Empty %s mask for subject %d.\n%s\n' ...
+               'Please use more liberal tissue probability thresholds and/or ' ...
+               'reduce the number of erosion or GM dilation cycles (where applicable).'], ...
+               mask_fields{iMask},iSub,filename);
+    end
 end
 
 end

@@ -169,11 +169,9 @@ for iSub = 1:length(group_HMP)
     clear HMP12 HMP24
     
     % Save FD.mat files
-    if ~exist(fullfile(GLM_subfolder,'TMFC_denoise','FD.mat'),'file')
-        FramewiseDisplacement = FD(iSub);
-        save(fullfile(GLM_subfolder,'TMFC_denoise','FD.mat'),'FramewiseDisplacement');
-        clear FramewiseDisplacement
-    end
+    FramewiseDisplacement = FD(iSub);
+    save(fullfile(GLM_subfolder,'TMFC_denoise','FD.mat'),'FramewiseDisplacement');
+    clear FramewiseDisplacement
     clear GLM_subfolder
 end
 end

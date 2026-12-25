@@ -1,4 +1,4 @@
-function tmfc_PEB_PPI(CACHE, iSub)  
+function tmfc_PEB_PPI(CACHE, iSub, useParROI, nW)
 
 % ========= Task-Modulated Functional Connectivity (TMFC) toolbox =========
 %
@@ -8,6 +8,13 @@ function tmfc_PEB_PPI(CACHE, iSub)
 % Copyright (C) 2026 Ruslan Masharipov
 % License: GPL-3.0-or-later
 % Contact: masharipov@ihb.spb.ru
+
+if nargin < 3
+    useParROI = false;
+end
+if nargin < 4
+    nW = 1;
+end
 
 subj   = CACHE.subjects.sublist(iSub);
 nSub   = CACHE.subjects.nSub;
@@ -164,7 +171,7 @@ for s = sess_num(:)'
     % matrix and the data must be WHITENED. Applying inverse whitening at this
     % stage would lead to a mismatch between DATA and DECONVOLUTION MATRIX
     % whitening. Later, for the gPPI model, we use the raw (not whitened) BOLD signal
-    % for the PHYS regressor to avoid the double-whitening issue (see He et al., 2025).
+    % for the PHYS regressor to avoid the double-whitening issue (Masharipov & Kireev, 2026).
     %-----------------------------------------------------------------------------------
 
     % --------------------------------------------------------------
@@ -182,6 +189,27 @@ for s = sess_num(:)'
     % --------------------------------------------------------------
     jConds = conds_by_sess{s};
     nCond_s = numel(jConds);
+
+    % --------------------------------------------------------------
+    % Deconvolution (PEB) for each ROI (invariant to condition: Y, xb and P
+    % depend only on ROI x run, so it is computed once and reused below)
+    % --------------------------------------------------------------
+    xn_all = cell(1, nROI);
+    if useParROI
+        parfor (kROI = 1:nROI,nW)
+            Y = Yall{1,kROI};
+            C  = spm_PEB(Y, P);
+            xn = xb * C{2}.E(1:N);
+            xn_all{1,kROI} = spm_detrend(xn);
+        end
+    else
+        for kROI = 1:nROI
+            Y = Yall{1,kROI};
+            C  = spm_PEB(Y, P);
+            xn = xb * C{2}.E(1:N);
+            xn_all{1,kROI} = spm_detrend(xn);
+        end
+    end
 
     % --------------------------------------------------------------
     % Compute PPI for each (cond, ROI)
@@ -209,15 +237,12 @@ for s = sess_num(:)'
         for kROI = 1:nROI
 
             roiName = ROIset.ROIs(kROI).name;
-            Y = Yall{1,kROI};
 
             fprintf('[PPI] Sub %02d/%02d | Run %02d/%02d | Cond %02d/%02d | ROI %03d/%03d (%s)\n', ...
                 iSub, nSub, s, maxSess, jCond, nCond, kROI, nROI, roiName);
 
-            % Deconvolution (PEB)
-            C  = spm_PEB(Y, P);
-            xn = xb * C{2}.E(1:N);
-            xn = spm_detrend(xn);
+            % Deconvolved neural signal, hoisted per ROI x run above
+            xn = xn_all{1,kROI};
 
             % Multiply psychological variable by neural signal (microtime)
             PSYxn = PSY .* xn;
@@ -239,7 +264,7 @@ for s = sess_num(:)'
         end
     end
 
-    clear xb Hxb X0 Q W P Yall
+    clear xb Hxb X0 Q W P Yall xn_all
 end
 end
 

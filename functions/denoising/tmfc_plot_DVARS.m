@@ -89,26 +89,9 @@ function plot_data(iSub)
     if exist('ax_frame_1','var') && ishandle(ax_frame_1), delete(ax_frame_1); end
     if exist('ax_frame_2','var') && ishandle(ax_frame_2), delete(ax_frame_2); end
     
-    % Prepare FD and DVARS time series -------------------------------------
-    FD_ts = []; preDVARS_ts = []; postDVARS_ts = [];
-    sess_sum = 0; sess = 0;
-    for jSess = 1:length(FD(iSub).Sess)
-        FD_ts = [FD_ts; FD(iSub).Sess(jSess).FD_ts];
-        if hasRWLS
-            preDVARS_ts = [preDVARS_ts; NaN(3,1); tmfc_zscore(preDVARS(iSub).DVARS.Sess(jSess).DVARS_ts(4:end-1)); NaN];
-        else
-            preDVARS_ts = [preDVARS_ts; NaN(3,1); spm_detrend(preDVARS(iSub).DVARS.Sess(jSess).DVARS_ts(4:end-1)); NaN];
-        end
-        if ~isempty(postDVARS)
-            if hasRWLS
-                postDVARS_ts = [postDVARS_ts; NaN(3,1); tmfc_zscore(postDVARS(iSub).DVARS.Sess(jSess).DVARS_ts(4:end-1)); NaN];
-            else
-                postDVARS_ts = [postDVARS_ts; NaN(3,1); spm_detrend(postDVARS(iSub).DVARS.Sess(jSess).DVARS_ts(4:end-1)); NaN];
-            end
-        end
-        sess_sum = sess_sum + length(FD(iSub).Sess(jSess).FD_ts);
-        sess = [sess; sess_sum + 1];
-    end
+    % Prepare FD and DVARS time series ------------------------------------
+    [FD_ts,preDVARS_ts,postDVARS_ts,sess] = get_subject_FD_DVARS_ts(iSub);
+    nRuns = numel(sess)-1;
 
     % Plotting FD
     ax_frame_1 = axes('Parent',DVARS_MW,'Units','normalized','Position',[0.075 0.53 .85 .2],'Color',[0.75 0.75 0.75]);
@@ -116,7 +99,7 @@ function plot_data(iSub)
     S1 = plot(ax_frame_1, FD_ts,'Color',[0 0.447 0.7410]); xlabel(ax_frame_1,'Scans'); ylabel(ax_frame_1,'FD, [mm]'); xlim(ax_frame_1,'tight'); x = xlim(ax_frame_1); y = ylim(ax_frame_1); hold(ax_frame_1,'on');
     
     % Plot sessions
-    for jSess = 1:length(FD(iSub).Sess)
+    for jSess = 1:nRuns
         if jSess>1
             S1 = plot(ax_frame_1, [sess(jSess) sess(jSess)],[y(1) y(2)],'-k');
         end
@@ -140,7 +123,7 @@ function plot_data(iSub)
         plot(ax_frame_2,postDVARS_ts,'Color',[0.8500 0.3250 0.0980]); hold(ax_frame_2,'on');
     end
     
-    for jSess = 1:length(FD(iSub).Sess)
+    for jSess = 1:nRuns
         if jSess>1
             plot(ax_frame_2, [sess(jSess) sess(jSess)],[y2*1.3 y1*1.1],'-k');
         end
@@ -343,7 +326,7 @@ end
 %--------------------------------------------------------------------------
 function report_txt = build_report_text()
 
-    toolbox_version = 'v1.5.1';
+    toolbox_version = 'v1.6.0';
     generated_on = datestr(now,'yyyy-mm-dd HH:MM:SS');
 
     pipeline_str = get_pipeline_string();
@@ -709,7 +692,7 @@ function txt = get_short_methods_text(pipeline_str,FD_summary,DVARS_summary,task
     reg_txt = get_regressor_methods_text(reg_summary);
 
     % Final report text
-    txt = ['Denoising was performed using TMFC_denoise v1.5.1. The selected denoising strategy included ' ...
+    txt = ['Denoising was performed using TMFC_denoise v1.6.0. The selected denoising strategy included ' ...
            motion_txt '.' spike_txt acc_txt acc_ort_txt phys_txt gsr_txt rwls_txt ' ' ...
            mask_txt ' The mean FD across subjects was ' ...
            fmt(FD_summary.meanFD.mean,2) ' mm (SD = ' fmt(FD_summary.meanFD.sd,2) ...
@@ -1290,11 +1273,11 @@ function fname = get_acompcor_fname()
     if (options.aCompCor(1) >= 1 || options.aCompCor(2) >= 1) && options.aCompCor_ort == 0
         fname = ['[aCompCor_' num2str(options.aCompCor(1)) 'WM_' num2str(options.aCompCor(2)) 'CSF]'];
     elseif (options.aCompCor(1) >= 1 || options.aCompCor(2) >= 1) && options.aCompCor_ort == 1
-        fname = ['[aCompCor_' num2str(options.aCompCor(1)) 'WM_' num2str(options.aCompCor(2)) 'CSF_Ort]'];
+        fname = ['[aCompCor_' num2str(options.aCompCor(1)) 'WM_' num2str(options.aCompCor(2)) 'CSF_Ort_' upper(options.motion) ']'];
     elseif options.aCompCor(1) == 0.5 && options.aCompCor_ort == 0
         fname = '[aCompCor50]';
     elseif options.aCompCor(1) == 0.5 && options.aCompCor_ort == 1
-        fname = '[aCompCor50_Ort]';
+        fname = ['[aCompCor50_Ort_' upper(options.motion) ']'];
     else
         fname = '';
     end
@@ -1533,7 +1516,7 @@ function h = create_subject_FD_DVARS_figure(iSub)
     hold(ax1,'on');
 
     y = ylim(ax1);
-    nRuns = length(FD(iSub).Sess);
+    nRuns = numel(sess)-1;
 
     for jSess = 1:nRuns
         if jSess > 1
@@ -1579,7 +1562,7 @@ function h = create_subject_FD_DVARS_figure(iSub)
     x = xlim(ax2);
     y = ylim(ax2);
 
-    nRuns = length(FD(iSub).Sess);
+    nRuns = numel(sess)-1;
 
     for jSess = 1:nRuns
         if jSess > 1
@@ -1604,35 +1587,56 @@ end
 function [FD_ts,preDVARS_ts,postDVARS_ts,sess] = get_subject_FD_DVARS_ts(iSub)
 
     FD_ts = [];
-    preDVARS_ts = [];
-    postDVARS_ts = [];
-    sess_sum = 0;
-    sess = 0;
+    pre_raw = [];
+    post_raw = [];
+    nscan = zeros(length(FD(iSub).Sess),1);
 
     for jSess = 1:length(FD(iSub).Sess)
-
         FD_ts = [FD_ts; FD(iSub).Sess(jSess).FD_ts];
+        pre_raw = [pre_raw; preDVARS(iSub).DVARS.Sess(jSess).DVARS_ts];
+
+        if ~isempty(postDVARS)
+            post_raw = [post_raw; postDVARS(iSub).DVARS.Sess(jSess).DVARS_ts];
+        end
+
+        nscan(jSess) = length(FD(iSub).Sess(jSess).FD_ts);
+    end
+
+    % Identify concatenated run boundaries
+    if isfield(FD,'nscan') && numel(nscan) == 1 && numel(FD(iSub).nscan) > 1
+        nscan = FD(iSub).nscan(:);
+    end
+
+    run_end = cumsum(nscan);
+    run_start = [1; run_end(1:end-1)+1];
+    sess = [0; run_end+1];
+
+    % Normalize DVARS separately for each original run
+    preDVARS_ts = nan(size(FD_ts));
+    postDVARS_ts = [];
+
+    if ~isempty(postDVARS)
+        postDVARS_ts = nan(size(FD_ts));
+    end
+
+    for iRun = 1:numel(nscan)
+        idx = run_start(iRun)+3:run_end(iRun)-1;
+
+        if isempty(idx), continue; end
 
         if hasRWLS
-            preDVARS_ts = [preDVARS_ts; NaN(3,1); ...
-                tmfc_zscore(preDVARS(iSub).DVARS.Sess(jSess).DVARS_ts(4:end-1)); NaN];
+            preDVARS_ts(idx) = tmfc_zscore(pre_raw(idx));
         else
-            preDVARS_ts = [preDVARS_ts; NaN(3,1); ...
-                spm_detrend(preDVARS(iSub).DVARS.Sess(jSess).DVARS_ts(4:end-1)); NaN];
+            preDVARS_ts(idx) = spm_detrend(pre_raw(idx));
         end
 
         if ~isempty(postDVARS)
             if hasRWLS
-                postDVARS_ts = [postDVARS_ts; NaN(3,1); ...
-                    tmfc_zscore(postDVARS(iSub).DVARS.Sess(jSess).DVARS_ts(4:end-1)); NaN];
+                postDVARS_ts(idx) = tmfc_zscore(post_raw(idx));
             else
-                postDVARS_ts = [postDVARS_ts; NaN(3,1); ...
-                    spm_detrend(postDVARS(iSub).DVARS.Sess(jSess).DVARS_ts(4:end-1)); NaN];
+                postDVARS_ts(idx) = spm_detrend(post_raw(idx));
             end
         end
-
-        sess_sum = sess_sum + length(FD(iSub).Sess(jSess).FD_ts);
-        sess = [sess; sess_sum + 1];
     end
 end
 

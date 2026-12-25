@@ -1,4 +1,4 @@
-function [sub_check] = tmfc_VOI(tmfc,ROI_set_number,start_sub)
+function [sub_check] = tmfc_VOI(tmfc,ROI_set_number,start_sub,end_sub,subjects_to_process)
 
 % ========= Task-Modulated Functional Connectivity (TMFC) toolbox =========
 %
@@ -13,6 +13,8 @@ function [sub_check] = tmfc_VOI(tmfc,ROI_set_number,start_sub)
 %   tmfc.subjects.name            - Subject names within the TMFC project
 %   tmfc.project_path             - Path where all results will be saved
 %   tmfc.defaults.parallel        - 0 or 1 (sequential/parallel computing)
+%   tmfc.defaults.nWorkers        - Requested maximum number of active workers (default: 4)
+%   tmfc.defaults.headless        - True or false (disable GUI and waitbars)
 %   tmfc.session_mode             - 'strict' or 'repeated'
 %                                   'strict' - use the selected runs/conditions
 %                                   'repeated' - process all runs for each subject
@@ -135,13 +137,18 @@ function [sub_check] = tmfc_VOI(tmfc,ROI_set_number,start_sub)
 %   tmfc.ROI_set(1).ROIs(1).path_masked(1).subjects = '...\Subject_0001\ROI_1_masked.nii';
 %   tmfc.ROI_set(1).ROIs(1).path_masked(2).subjects = '...\Subject_0002\ROI_1_masked.nii';
 %
-% FORMAT [sub_check] = tmfc_VOI(tmfc,ROI_set_number,start_sub)
-% Run the function starting from a specific subject in the path list for
-% the selected ROI set.
+% FORMAT [sub_check] = tmfc_VOI(tmfc,ROI_set_number,start_sub,end_sub)
+% Process a specified range of subjects (inclusive).
 %
 %   tmfc           - As above
 %   ROI_set_number - Number of the ROI set in the tmfc structure
-%   start_sub      - Subject number in the list to start computations from
+%   start_sub      - First subject to process (default: 1)
+%   end_sub        - Last subject to process (default: last subject)
+%
+% FORMAT [sub_check] = tmfc_VOI(tmfc,ROI_set_number,[],[],subjects_to_process)
+% Process an explicit list of subject indices.
+%
+%   subjects_to_process - Vector of unique subject indices to process
 %
 % =========================================================================
 % Copyright (C) 2026 Ruslan Masharipov
@@ -154,6 +161,16 @@ if nargin == 1
 elseif nargin == 2
    start_sub = 1;
 end
+
+% Headless mode (default: preserve GUI behavior)
+if ~isfield(tmfc.defaults,'headless') || isempty(tmfc.defaults.headless)
+    tmfc.defaults.headless = false;
+end
+validateattributes(tmfc.defaults.headless,{'numeric','logical'},{'real','finite','scalar'});
+if tmfc.defaults.headless ~= 0 && tmfc.defaults.headless ~= 1
+    error('tmfc_VOI:Headless','headless must be 0 or 1.');
+end
+showGUI = ~tmfc.defaults.headless && usejava('desktop');
 
 % Check subject names
 if ~isfield(tmfc.subjects,'name')
@@ -169,49 +186,81 @@ else
     session_mode = tmfc.session_mode;
 end
 
-try
-    main_GUI = guidata(findobj('Tag','TMFC_GUI'));                           
-    set(main_GUI.TMFC_GUI_S3,'String', 'Updating...','ForegroundColor',[0.772, 0.353, 0.067]);       
-end
-
+% Select subjects to process
 nSub = length(tmfc.subjects);
+if nargin < 5
+    if nargin < 4 || isempty(end_sub)
+        end_sub = nSub;
+    end
+    validateattributes(start_sub,{'numeric'},{'scalar','integer','>=',1,'<=',nSub});
+    validateattributes(end_sub,{'numeric'},{'scalar','integer','>=',start_sub,'<=',nSub});
+    subjects_to_process = start_sub:end_sub;
+else
+    if ~isempty(start_sub) || ~isempty(end_sub)
+        error('tmfc_VOI:InvalidSubjectSelection','Specify either a subject range or a list of subject indices.');
+    end
+    validateattributes(subjects_to_process,{'numeric'},{'vector','nonempty','real','finite','integer','>=',1,'<=',nSub});
+    subjects_to_process = subjects_to_process(:)';
+    if numel(unique(subjects_to_process)) ~= numel(subjects_to_process)
+        error('tmfc_VOI:DuplicateSubjects','Subject indices must be unique.');
+    end
+end
+nSubRun = numel(subjects_to_process);
+
 nROI = length(tmfc.ROI_set(ROI_set_number).ROIs);
 cond_list = tmfc.ROI_set(ROI_set_number).gPPI.conditions;
-nCond = length(cond_list);
 
 sub_check = zeros(1,nSub);
-if start_sub > 1
-    sub_check(1:start_sub) = 1;
+nDoneBefore = 0;
+if nargin < 4 && start_sub > 1
+    sub_check(1:start_sub-1) = 1;
+elseif nargin >= 5 && showGUI
+    if isfield(tmfc.ROI_set(ROI_set_number),'subjects')
+        Rsub = tmfc.ROI_set(ROI_set_number).subjects;
+        if isfield(Rsub,'VOI')
+            previous_done = [Rsub.VOI] == 1;
+            if numel(previous_done) == nSub
+                previous_done(subjects_to_process) = false;
+                nDoneBefore = nnz(previous_done);
+            end
+        end
+    end
 end
 
 % Initialize SPM
 spm('defaults','fmri');
-spm_jobman('initcfg');
 spm_get_defaults('cmdline',true);
 
-% Initialize parfor
-useParROI = false;
-useParSub = false;
-hasPCT = (exist('parfor','builtin')==5) && license('test','Distrib_Computing_Toolbox');
-if tmfc.defaults.parallel==1 && hasPCT
-    p = gcp('nocreate');
-    if isempty(p)
-        parpool;
-        p = gcp('nocreate');
+if showGUI
+    cleanupObj = onCleanup(@unfreeze_after_ctrl_c);
+    try
+        main_GUI = guidata(findobj('Tag','TMFC_GUI'));
+        set(main_GUI.TMFC_GUI_S3,'String', 'Updating...','ForegroundColor',[0.772, 0.353, 0.067]);
     end
-    nW = p.NumWorkers;
-    nSubRun = nSub - start_sub + 1;
-
-    % Single ROI, many subjects - parallelize over subjects.
-    % Many ROIs - parallelize over ROIs
-    if (nSubRun >= nW) && (nROI < nW)
-        useParSub = true;
-    else
-        useParROI  = (nROI >= nW) && (nROI >= 4);
-    end
+    try, figure(findobj('Tag','TMFC_GUI')); end
 end
 
-try, figure(findobj('Tag','TMFC_GUI')); end
+% Select the parallelization strategy before opening a pool
+nW = tmfc_parallel_pool(tmfc.defaults,false);
+bestMode = tmfc_VOI_select_mode(nSubRun,nROI,nW);
+if bestMode ~= 1
+    nW = tmfc_parallel_pool(tmfc.defaults,true);
+    bestMode = tmfc_VOI_select_mode(nSubRun,nROI,nW);
+end
+useParSub = (bestMode == 2);
+useParROI = (bestMode == 3);
+
+% Limit active workers to the tasks of the selected mode
+if useParSub
+    nW = min(nW,nSubRun);
+elseif useParROI
+    nW = min(nW,nROI);
+else
+    nW = 1;
+end
+
+showWaitbar = showGUI && nSubRun > 1;
+D = []; w = [];
 
 % -------------------------------------------------------------------------
 % Subject loop
@@ -219,13 +268,15 @@ try, figure(findobj('Tag','TMFC_GUI')); end
 if ~useParSub
 
     % Initialize waitbar
-    w = waitbar(0,'Please wait...','Name','VOI time-series extraction','Tag','tmfc_waitbar');
-    start_time = tic;
-    count_sub = 1;
-    cleanupObj = onCleanup(@unfreeze_after_ctrl_c);
+    if showWaitbar
+        w = waitbar(0,'Please wait...','Name','VOI time-series extraction','Tag','tmfc_waitbar');
+        start_time = tic;
+        count_sub = 1;
+    end
 
     % ===================== Subjects: sequential ==========================
-    for iSub = start_sub:nSub
+    for kSub = 1:nSubRun
+        iSub = subjects_to_process(kSub);
 
         % Load SPM
         SPM = load(tmfc.subjects(iSub).path).SPM;
@@ -244,28 +295,12 @@ if ~useParSub
             weights(iCond,cond_col(iCond)) = 1;
         end
 
-        % Check if contrast already exists
-        idx = [];
-        if isfield(SPM,'xCon') && ~isempty(SPM.xCon)
-            idx = find(arrayfun(@(c) isequal(c.c, weights') && isfield(c,'STAT') && strcmpi(c.STAT,'F'), SPM.xCon), 1, 'first');
-            nCon = numel(SPM.xCon);
-        else
-            nCon = 0;
+        % Create F-contrast in memory
+        [c,I,emsg] = spm_conman('ParseCon',weights,SPM.xX.xKXs,'F');
+        if ~isempty(emsg) || isempty(c) || ~all(I)
+            error('tmfc_VOI:InvalidContrast','Invalid F-contrast.');
         end
-
-        % Estimate contrasts only if missing
-        if isempty(idx)
-            matlabbatch = [];
-            matlabbatch{1}.spm.stats.con.spmmat = {tmfc.subjects(iSub).path};
-            matlabbatch{1}.spm.stats.con.consess{1}.fcon.name = 'F_conditions_of_interest';
-            matlabbatch{1}.spm.stats.con.consess{1}.fcon.weights = weights;
-            matlabbatch{1}.spm.stats.con.consess{1}.fcon.sessrep = 'none';
-            matlabbatch{1}.spm.stats.con.delete = 0;
-            spm_jobman('run',matlabbatch);
-            idx = nCon + 1;
-            % Reload SPM.mat to update SPM.xCon
-            SPM = load(tmfc.subjects(iSub).path).SPM;
-        end
+        xCon = spm_FcUtil('Set','F_conditions_of_interest','F','c',c,SPM.xX.xKXs);
 
         % Remove existing VOI folder for this subject
         outPath = fullfile(tmfc.project_path,'ROI_sets',tmfc.ROI_set(ROI_set_number).set_name,'VOIs',tmfc.subjects(iSub).name);
@@ -292,7 +327,7 @@ if ~useParSub
         for ss = 1:numel(SPM.Sess)
             SPMr.Sess(ss).row = SPM.Sess(ss).row;
         end
-        SPMr.xCon = SPM.xCon(idx);
+        SPMr.xCon = xCon;
 
         % ====================== ROIs: sequential =========================
         if ~useParROI
@@ -316,7 +351,7 @@ if ~useParSub
         % ======================= ROIs: parallel ==========================            
         else 
             SPMrc = parallel.pool.Constant(SPMr);
-            parfor kROI = 1:nROI
+            parfor (kROI = 1:nROI,nW)
                 roiName = tmfc.ROI_set(ROI_set_number).ROIs(kROI).name;
     
                 fprintf('[VOI] Sub %02d/%02d | ROI %03d/%03d (%s)\n', ...
@@ -337,67 +372,76 @@ if ~useParSub
 
         sub_check(iSub) = 1;
 
-        % Update main TMFC GUI
-        try
-            main_GUI = guidata(findobj('Tag','TMFC_GUI'));
-            set(main_GUI.TMFC_GUI_S3,'String', strcat(num2str(iSub), '/', num2str(nSub), ' done'),'ForegroundColor',[0.219, 0.341, 0.137]);
+        if showGUI
+            % Update main TMFC GUI
+            try
+                main_GUI = guidata(findobj('Tag','TMFC_GUI'));
+                set(main_GUI.TMFC_GUI_S3,'String', strcat(num2str(nDoneBefore + nnz(sub_check)), '/', num2str(nSub), ' done'),'ForegroundColor',[0.219, 0.341, 0.137]);
+            end
         end
 
-        % Update waitbar
-        elapsed_time = toc(start_time);
-        time_per_sub = elapsed_time/count_sub;
-        count_sub = count_sub + 1;
-        time_remaining = (nSub-iSub)*time_per_sub;
-        hms = fix(mod((time_remaining), [0, 3600, 60]) ./ [3600, 60, 1]);
-        try
-            waitbar(iSub/nSub, w, [num2str(iSub/nSub*100,'%.f') '%, ' num2str(hms(1),'%02.f') ':' num2str(hms(2),'%02.f') ':' num2str(hms(3),'%02.f') ' [hr:min:sec] remaining']);
+        if showWaitbar
+            % Update waitbar
+            elapsed_time = toc(start_time);
+            time_per_sub = elapsed_time/count_sub;
+            count_sub = count_sub + 1;
+            time_remaining = (nSubRun-kSub)*time_per_sub;
+            hms = fix(mod((time_remaining), [0, 3600, 60]) ./ [3600, 60, 1]);
+            progress = kSub/nSubRun;
+            try
+                waitbar(progress, w, [num2str(progress*100,'%.f') '%, ' num2str(hms(1),'%02.f') ':' num2str(hms(2),'%02.f') ':' num2str(hms(3),'%02.f') ' [hr:min:sec] remaining']);
+            end
         end
 
         clear SPM SPMr SPMrc
     end
     
-    % Close waitbar
-    try
-        delete(w);
-    end
 else
     % ====================== Subjects: parallel ===========================
-    try % Waitbar for MATLAB R2017a and higher
-        D = parallel.pool.DataQueue;            
-        w = waitbar(0,'Please wait...','Name','VOI time-series extraction','Tag','tmfc_waitbar');
-        afterEach(D, @tmfc_parfor_waitbar);     % Command to update waitbar
-        tmfc_parfor_waitbar(w,nSub,start_sub);
-    catch % No waitbar for MATLAB R2016b and earlier
-        D = [];
-        opts = struct('WindowStyle','non-modal','Interpreter','tex');
-        w = warndlg({'\fontsize{12}Sorry, waitbar progress update is not available for parallel computations in MATLAB R2016b and earlier.',[],...
-            'Please wait until all computations are completed.',[],...
-            'If you want to interrupt computations:',...
-            '   1) Do not close this window;',...
-            '   2) Select MATLAB main window;',...
-            '   3) Press Ctrl+C.'},'Please wait...',opts);
-    end
-        
-    cleanupObj = onCleanup(@unfreeze_after_ctrl_c);
-
-    parfor iSub = start_sub:nSub
-        ok = tmfc_VOI_one_sub(tmfc,ROI_set_number,iSub,cond_list,session_mode,nSub,nROI);
-        sub_check(iSub) = ok;
-        try
-            send(D,[]);
+    if showWaitbar
+        try % Waitbar for MATLAB R2017a and higher
+            D = parallel.pool.DataQueue;            
+            w = waitbar(0,'Please wait...','Name','VOI time-series extraction','Tag','tmfc_waitbar');
+            afterEach(D, @tmfc_parfor_waitbar);     % Command to update waitbar
+            tmfc_parfor_waitbar(w,nSubRun,1);
+        catch % No waitbar for MATLAB R2016b and earlier
+            D = [];
+            if ~isempty(w), try, delete(w); end, end
+            opts = struct('WindowStyle','non-modal','Interpreter','tex');
+            w = warndlg({'\fontsize{12}Sorry, waitbar progress update is not available for parallel computations in MATLAB R2016b and earlier.',[],...
+                'Please wait until all computations are completed.',[],...
+                'If you want to interrupt computations:',...
+                '   1) Do not close this window;',...
+                '   2) Select MATLAB main window;',...
+                '   3) Press Ctrl+C.'},'Please wait...',opts);
+            set(w,'Tag','tmfc_waitbar');
         end
     end
 
-    % Update TMFC GUI window
-    try
-        set(main_GUI.TMFC_GUI_S3,'String', strcat(num2str(nSub), '/', num2str(nSub), ' done'), 'ForegroundColor', [0.219, 0.341, 0.137]);
+    run_check = zeros(1,nSubRun);
+    parfor (kSub = 1:nSubRun,nW)
+        iSub = subjects_to_process(kSub);
+        run_check(kSub) = tmfc_VOI_one_sub(tmfc,ROI_set_number,iSub,cond_list,session_mode,nSub,nROI);
+        if showWaitbar && ~isempty(D)
+            try, send(D,[]); end
+        end
     end
+    sub_check(subjects_to_process) = run_check;
 
-    % Close waitbar
+    % Update TMFC GUI window
+    if showGUI
+        try
+            set(main_GUI.TMFC_GUI_S3,'String', strcat(num2str(nDoneBefore + nnz(sub_check)), '/', num2str(nSub), ' done'), 'ForegroundColor', [0.219, 0.341, 0.137]);
+        end
+    end
+end
+
+% Close waitbar
+if showWaitbar
     try
         delete(w);
     end
-end 
+end
 
 %==========================================================================
 function unfreeze_after_ctrl_c()    
@@ -406,7 +450,7 @@ function unfreeze_after_ctrl_c()
         GUI = guidata(findobj('Tag','TMFC_GUI')); 
         set([GUI.TMFC_GUI_B1, GUI.TMFC_GUI_B2, GUI.TMFC_GUI_B3, GUI.TMFC_GUI_B4,...
            GUI.TMFC_GUI_B5a, GUI.TMFC_GUI_B5b, GUI.TMFC_GUI_B6, GUI.TMFC_GUI_B7,...
-           GUI.TMFC_GUI_B8, GUI.TMFC_GUI_B9, GUI.TMFC_GUI_B10, GUI.TMFC_GUI_B11,...
+           GUI.TMFC_GUI_B8, GUI.TMFC_GUI_B9, ...
            GUI.TMFC_GUI_B12a,GUI.TMFC_GUI_B12b,GUI.TMFC_GUI_B13a,GUI.TMFC_GUI_B13b,...
            GUI.TMFC_GUI_B14a, GUI.TMFC_GUI_B14b], 'Enable', 'on');
     end 
@@ -434,31 +478,12 @@ function ok = tmfc_VOI_one_sub(tmfc,ROI_set_number,iSub,cond_list,session_mode,n
         weights(iCond,cond_col(iCond)) = 1;
     end
 
-    % Check if contrast already exists
-    idx = [];
-    if isfield(SPM,'xCon') && ~isempty(SPM.xCon)
-        idx = find(arrayfun(@(c) isequal(c.c, weights') && isfield(c,'STAT') && strcmpi(c.STAT,'F'), SPM.xCon), 1, 'first');
-        nCon = numel(SPM.xCon);
-    else
-        nCon = 0;
+    % Create F-contrast in memory
+    [c,I,emsg] = spm_conman('ParseCon',weights,SPM.xX.xKXs,'F');
+    if ~isempty(emsg) || isempty(c) || ~all(I)
+        error('tmfc_VOI:InvalidContrast','Invalid F-contrast.');
     end
-
-    % Estimate contrasts only if missing
-    if isempty(idx)
-        matlabbatch = [];
-        matlabbatch{1}.spm.stats.con.spmmat = {tmfc.subjects(iSub).path};
-        matlabbatch{1}.spm.stats.con.consess{1}.fcon.name = 'F_conditions_of_interest';
-        matlabbatch{1}.spm.stats.con.consess{1}.fcon.weights = weights;
-        matlabbatch{1}.spm.stats.con.consess{1}.fcon.sessrep = 'none';
-        matlabbatch{1}.spm.stats.con.delete = 0;
-        spm('defaults','fmri');
-        spm_jobman('initcfg');
-        spm_get_defaults('cmdline',true);
-        spm_jobman('run',matlabbatch);
-        idx = nCon + 1;
-        % Reload SPM.mat to update SPM.xCon
-        SPM = load(tmfc.subjects(iSub).path).SPM;
-    end
+    xCon = spm_FcUtil('Set','F_conditions_of_interest','F','c',c,SPM.xX.xKXs);
 
     % Remove existing VOI folder for this subject 
     outPath = fullfile(tmfc.project_path,'ROI_sets',tmfc.ROI_set(ROI_set_number).set_name,'VOIs',tmfc.subjects(iSub).name);
@@ -485,7 +510,7 @@ function ok = tmfc_VOI_one_sub(tmfc,ROI_set_number,iSub,cond_list,session_mode,n
     for ss = 1:numel(SPM.Sess)
         SPMr.Sess(ss).row = SPM.Sess(ss).row;
     end
-    SPMr.xCon = SPM.xCon(idx);
+    SPMr.xCon = xCon;
 
     % ROI loop (only sequential)
     for kROI = 1:nROI
@@ -555,6 +580,23 @@ function cond_col = tmfc_get_F_contrast_columns(SPM,conditions,session_mode)
     % Prevent duplicated rows if the same column was selected twice
     cond_col = sort(unique(cond_col));
 
+end
+
+% Select sequential, subject-parallel or ROI-parallel computations
+function bestMode = tmfc_VOI_select_mode(nSubRun,nROI,nW)
+    bestMode = 1;
+    if nW > 1
+        costSEQ = nSubRun*nROI;
+        costSUB = Inf;
+        costROI = Inf;
+        if nSubRun > 1
+            costSUB = ceil(nSubRun/nW)*nROI;
+        end
+        if nROI > 1
+            costROI = nSubRun*(ceil(nROI/nW)+1);
+        end
+        [~,bestMode] = min([costSEQ costSUB costROI]);
+    end
 end
 
 % Waitbar for parallel mode

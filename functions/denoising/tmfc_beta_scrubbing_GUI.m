@@ -51,6 +51,10 @@ for iSub = 1:nSub
     beta_info(iSub).Subject = tmfc.subjects(iSub).name;
     beta_info(iSub).RT = RT;
     beta_info(iSub).Cond = struct([]);
+    beta_info(iSub).runScans = cell(1,numel(SPM.Sess));
+    for iSess = 1:numel(SPM.Sess)
+        beta_info(iSub).runScans{iSess} = tmfc_BSC_run_scans(SPM,iSess);
+    end
 
     if strcmp(session_mode,'repeated')
         kCond = 0;
@@ -59,8 +63,10 @@ for iSub = 1:nSub
                 kCond = kCond + 1;
                 iU = cond_list(jCond).number;
 
-                tEnd = (SPM.nscan(iSess)-1)*RT;
-                tMax = tEnd - 8;
+                runScans = tmfc_BSC_run_scans(SPM,iSess);
+                if strcmp(mode,'LSS_after_FIR')
+                    runScans = SPM.nscan(iSess);
+                end
 
                 ons = SPM.Sess(iSess).U(iU).ons;
 
@@ -70,7 +76,7 @@ for iSub = 1:nSub
                     ons_sec = ons;
                 end
 
-                keep = (ons_sec >= 0) & (ons_sec <= tMax);
+                keep = tmfc_BSC_keep_trials(ons_sec,RT,runScans);
 
                 file_name = regexprep(cond_list(jCond).file_name, ...
                     '^\[(Run|Sess)_\d+\]', ...
@@ -88,8 +94,10 @@ for iSub = 1:nSub
             iSess = cond_list(jCond).sess;
             iU    = cond_list(jCond).number;
     
-            tEnd = (SPM.nscan(iSess)-1)*RT;
-            tMax = tEnd - 8;
+            runScans = tmfc_BSC_run_scans(SPM,iSess);
+            if strcmp(mode,'LSS_after_FIR')
+                runScans = SPM.nscan(iSess);
+            end
     
             ons = SPM.Sess(iSess).U(iU).ons;
     
@@ -99,7 +107,7 @@ for iSub = 1:nSub
                 ons_sec = ons;
             end
     
-            keep = (ons_sec >= 0) & (ons_sec <= tMax);
+            keep = tmfc_BSC_keep_trials(ons_sec,RT,runScans);
     
             beta_info(iSub).Cond(jCond).sess = iSess;
             beta_info(iSub).Cond(jCond).trial_onsets_sec = ons_sec(keep);
@@ -140,7 +148,7 @@ S = plot(ax_frame,[0]);
 % GUI elements
 if isunix; fontscale = 0.85; else; fontscale = 1; end
 
-note_str = {'NOTE: Beta values are flagged for removal if the number of scans with FD above threshold within the selected time window from trial onset is greater than or equal to the selected minimum number of flagged TRs.'};
+note_str = {'NOTE: Beta values are flagged for removal if the number of scans with FD above threshold within the selected post-onset window is greater than or equal to the minimum number of flagged TRs. Preview before beta-image outlier removal.'};
 
 FD_MW_panel_1 = uipanel(FD_MW,'Units','normalized','Position',[0.075 0.15 0.48 0.22], ...
     'HighLightColor',[0.78 0.78 0.78],'BackgroundColor','w','BorderType','line');
@@ -282,12 +290,17 @@ function plot_data(FD_threshold,iSub)
     xlabel(ax_frame,'Scans','FontSize',9);
     ylabel(ax_frame,'FD, [mm]','FontSize',9);
 
-    FD_ts = []; sess_sum = 0; sess = 0;
+    FD_ts = [];
+    runScans = [];
     for jSess = 1:length(FD(iSub).Sess)
-        FD_ts = [FD_ts; FD(iSub).Sess(jSess).FD_ts];
-        sess_sum = sess_sum + length(FD(iSub).Sess(jSess).FD_ts) + 1;
-        sess = [sess; sess_sum];
+        FD_ts = [FD_ts; FD(iSub).Sess(jSess).FD_ts(:)];
+        if strcmp(mode,'LSS')
+            runScans = [runScans beta_info(iSub).runScans{jSess}];
+        else
+            runScans = [runScans numel(FD(iSub).Sess(jSess).FD_ts)];
+        end
     end
+    sess = [0 cumsum(runScans)];
 
     S = plot(ax_frame, FD_ts,'Color',[0 0.447 0.7410]);
     xlim(ax_frame,'tight');
@@ -295,11 +308,11 @@ function plot_data(FD_threshold,iSub)
     y = ylim(ax_frame);
     hold(ax_frame,'on');
 
-    for jSess = 1:length(FD(iSub).Sess)
-        if jSess > 1
-            plot(ax_frame, [sess(jSess) sess(jSess)],[y(1) y(2)],'-k');
+    for jRun = 1:numel(runScans)
+        if jRun > 1
+            plot(ax_frame, [sess(jRun)+0.5 sess(jRun)+0.5],[y(1) y(2)],'-k');
         end
-        text(ax_frame, sess(jSess)+10, y(2), {['Run ' num2str(jSess)]}, ...
+        text(ax_frame, sess(jRun)+10, y(2), {['Run ' num2str(jRun)]}, ...
             'VerticalAlignment','top');
     end
 
@@ -326,7 +339,12 @@ function update_text(~,~)
             RT = beta_info(jSub).RT;
             FD_ts = FD(jSub).Sess(iSess).FD_ts;
 
-            flagged_trials = tmfc_flag_betas_from_FD(FD_ts,ons_sec,RT,beta_scrubbing_options);
+            if strcmp(mode,'LSS')
+                runScans = beta_info(jSub).runScans{iSess};
+            else
+                runScans = numel(FD_ts);
+            end
+            flagged_trials = tmfc_flag_betas_from_FD(FD_ts,ons_sec,RT,beta_scrubbing_options,runScans);
 
             flagged(jSub).Cond(jCond).sess = iSess;
             flagged(jSub).Cond(jCond).file_name = beta_info(jSub).Cond(jCond).file_name;
@@ -414,15 +432,42 @@ delete(FD_MW);
 end
 
 % =========================================================================
+% Scan counts of the original runs within an SPM session
+function runScans = tmfc_BSC_run_scans(SPM,iSess)
+    if numel(SPM.nscan) ~= numel(SPM.Sess)
+        runScans = double(SPM.nscan(:)');
+        if numel(SPM.Sess) ~= 1 || sum(runScans) ~= numel(SPM.Sess(iSess).row)
+            error('Invalid concatenated GLM scan counts.');
+        end
+    else
+        runScans = numel(SPM.Sess(iSess).row);
+    end
+end
+
+% =========================================================================
+% Exclude trials within 8 seconds of each original run end
+function keep = tmfc_BSC_keep_trials(ons_sec,RT,runScans)
+    tStart = [0 cumsum(runScans(1:end-1))]*RT;
+    tMax = (cumsum(runScans)-1)*RT - 8;
+    keep = false(size(ons_sec));
+    for jRun = 1:numel(runScans)
+        keep = keep | (ons_sec >= tStart(jRun) & ons_sec <= tMax(jRun));
+    end
+end
+
+% =========================================================================
 % Flag beta values based on FD in post-onset time window
-function flagged_beta = tmfc_flag_betas_from_FD(FD_ts,trial_onsets_sec,RT,beta_scrubbing_options)
+function flagged_beta = tmfc_flag_betas_from_FD(FD_ts,trial_onsets_sec,RT,beta_scrubbing_options,runScans)
 
 flagged_beta = zeros(length(trial_onsets_sec),1);
 scan_times = (0:length(FD_ts)-1)' * RT;
+runEnds = cumsum(runScans)*RT;
 
 for kTrial = 1:length(trial_onsets_sec)
     t1 = trial_onsets_sec(kTrial);
-    t2 = t1 + beta_scrubbing_options.time_window;
+    jRun = find(t1 < runEnds,1);
+    if isempty(jRun) || t1 < 0, continue; end
+    t2 = min(t1 + beta_scrubbing_options.time_window,runEnds(jRun)-RT);
 
     idx = find(scan_times >= t1 & scan_times <= t2);
 

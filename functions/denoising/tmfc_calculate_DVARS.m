@@ -14,15 +14,33 @@ function [preDVARS,postDVARS] = tmfc_calculate_DVARS(FD,SPM_paths,options,masks,
 % DVARS is computed before and after noise regression.
 % (original vs. updated GLM, respectively).
 % =========================================================================
-% Copyright (C) 2025 Ruslan Masharipov
+% Copyright (C) 2026 Ruslan Masharipov
 % License: GPL-3.0-or-later
 % Contact: masharipov@ihb.spb.ru
 
+% Check headless mode
+%--------------------------------------------------------------------------
+if ~isfield(options,'headless') || isempty(options.headless)
+    options.headless = false;
+end
+validateattributes(options.headless,{'numeric','logical'},{'real','finite','scalar'});
+if ~ismember(options.headless,[0 1])
+    error('headless must be 0 or 1.');
+end
+showGUI = ~options.headless && usejava('desktop');
+
+% Check memory budget
+%--------------------------------------------------------------------------
+if ~isfield(options,'maxmem') || isempty(options.maxmem)
+    options.maxmem = 2^32;
+end
+validateattributes(options.maxmem,{'numeric'},{'real','finite','scalar','positive'});
+
 % Specify filename for DVARS after denoising
 %--------------------------------------------------------------------------
-if (options.aCompCor(1) > 1 || options.aCompCor(2) > 1) && options.aCompCor_ort == 0
+if (options.aCompCor(1) >= 1 || options.aCompCor(2) >= 1) && options.aCompCor_ort == 0
     aCompCor_fname = ['[aCompCor_' num2str(options.aCompCor(1)) 'WM_' num2str(options.aCompCor(2)) 'CSF]'];
-elseif (options.aCompCor(1) > 1 || options.aCompCor(2) > 1) && options.aCompCor_ort == 1
+elseif (options.aCompCor(1) >= 1 || options.aCompCor(2) >= 1) && options.aCompCor_ort == 1
     aCompCor_fname = ['[aCompCor_' num2str(options.aCompCor(1)) 'WM_' num2str(options.aCompCor(2)) 'CSF_Ort]'];
 elseif options.aCompCor(1) == 0.5 && options.aCompCor_ort == 0
     aCompCor_fname = '[aCompCor50]';
@@ -40,9 +58,11 @@ DVARS2_fname = strcat(DVARS2_fname,'.mat');
 
 % Calculate DVARS
 %--------------------------------------------------------------------------
-w = waitbar(0,'Please wait...','Name','Calculating DVARS');
-for iSub = 1:length(SPM_paths)
+if showGUI
+    w = waitbar(0,'Please wait...','Name','Calculating DVARS');
+end
 
+for iSub = 1:length(SPM_paths)
     % GM mask path
     %----------------------------------------------------------------------
     GM_path = masks.GM{iSub};
@@ -54,12 +74,13 @@ for iSub = 1:length(SPM_paths)
     %----------------------------------------------------------------------
     if ~exist(fullfile(masks.glm_paths{iSub},'DVARS_before_denoising.mat'),'file')
         SPM = load(SPM_paths{iSub}).SPM;
-        GM = tmfc_extract_GM_residuals(SPM,GM_path,0);
+        GM = tmfc_extract_GM_residuals(SPM,GM_path,0,options.maxmem);
         FD_DVARS_corr = [];
         for jSess = 1:size(SPM.Sess,2)
             DVARS.Sess(jSess).DVARS_ts = sqrt(mean([zeros(1,size(GM(SPM.Sess(jSess).row,:),2)); diff(GM(SPM.Sess(jSess).row,:))].^2, 2));
-            DVARS.Sess(jSess).DVARS_ts(1:3) = NaN; DVARS.Sess(jSess).DVARS_ts(end) = NaN;
-            DVARS.Sess(jSess).FD_DVARS_corr = tmfc_corr(DVARS.Sess(jSess).DVARS_ts(4:end-1),FD(iSub).Sess(jSess).FD_ts(4:end-1));
+            valid = tmfc_DVARS_valid_scans(SPM,jSess);
+            DVARS.Sess(jSess).DVARS_ts(~valid) = NaN;
+            DVARS.Sess(jSess).FD_DVARS_corr = tmfc_corr(DVARS.Sess(jSess).DVARS_ts(valid),FD(iSub).Sess(jSess).FD_ts(valid));
             FD_DVARS_corr = [FD_DVARS_corr DVARS.Sess(jSess).FD_DVARS_corr];
             % -------------------------------------------------------------
             % Task-DVARS correlations
@@ -87,11 +108,11 @@ for iSub = 1:length(SPM_paths)
                 DVARS.Sess(jSess).task_names = SPM.xX.name(task_cols);
 
                 Xtask = SPM.xX.X(SPM.Sess(jSess).row, task_cols);
-                y = DVARS.Sess(jSess).DVARS_ts(4:end-1);
+                y = DVARS.Sess(jSess).DVARS_ts(valid);
 
                 taskDV = nan(1, size(Xtask,2));
                 for k = 1:size(Xtask,2)
-                    x = Xtask(4:end-1, k);
+                    x = Xtask(valid,k);
                     taskDV(k) = tmfc_corr(y, x);
                 end
 
@@ -165,15 +186,35 @@ for iSub = 1:length(SPM_paths)
 
     % DVARS (after denoising) (use updated GLM)
     %----------------------------------------------------------------------
-    if ~exist(fullfile(masks.glm_paths{iSub},DVARS2_fname),'file')
+    % Skip post-denoising DVARS if the updated GLM is unavailable
+    if isempty(output_paths) && ~strcmpi(DVARS2_fname,'DVARS_[6HMP].mat')
+        if showGUI
+            try; waitbar(iSub/length(SPM_paths),w,['Subject No. ' num2str(iSub)]); end
+        end
+        continue;
+    end
+
+    % Check if DVARS needs to be recalculated
+    DVARS_file = fullfile(masks.glm_paths{iSub},DVARS2_fname);
+    recalculate = ~exist(DVARS_file,'file');
+    if ~recalculate && ~strcmpi(DVARS2_fname,'DVARS_[6HMP].mat')
+        batch_file = fullfile(output_paths{iSub},'GLM_batch.mat');
+        if exist(batch_file,'file')
+            batch_info = dir(batch_file);
+            DVARS_info = dir(DVARS_file);
+            recalculate = batch_info.datenum > DVARS_info.datenum;
+        end
+    end
+    if recalculate
         if strcmpi(DVARS2_fname,'DVARS_[6HMP].mat')
             SPM = load(SPM_paths{iSub}).SPM;
-            GM = tmfc_extract_GM_residuals(SPM,GM_path,1);
+            GM = tmfc_extract_GM_residuals(SPM,GM_path,1,options.maxmem);
             FD_DVARS_corr = [];
             for jSess = 1:size(SPM.Sess,2)
                 DVARS.Sess(jSess).DVARS_ts = sqrt(mean([zeros(1,size(GM(SPM.Sess(jSess).row,:),2)); diff(GM(SPM.Sess(jSess).row,:))].^2, 2));
-                DVARS.Sess(jSess).DVARS_ts(1:3) = NaN; DVARS.Sess(jSess).DVARS_ts(end) = NaN;
-                DVARS.Sess(jSess).FD_DVARS_corr = tmfc_corr(DVARS.Sess(jSess).DVARS_ts(4:end-1),FD(iSub).Sess(jSess).FD_ts(4:end-1));
+                valid = tmfc_DVARS_valid_scans(SPM,jSess);
+                DVARS.Sess(jSess).DVARS_ts(~valid) = NaN;
+                DVARS.Sess(jSess).FD_DVARS_corr = tmfc_corr(DVARS.Sess(jSess).DVARS_ts(valid),FD(iSub).Sess(jSess).FD_ts(valid));
                 FD_DVARS_corr = [FD_DVARS_corr DVARS.Sess(jSess).FD_DVARS_corr];
                 % -------------------------------------------------------------
                 % Task-DVARS correlations
@@ -201,11 +242,11 @@ for iSub = 1:length(SPM_paths)
                     DVARS.Sess(jSess).task_names = SPM.xX.name(task_cols);
 
                     Xtask = SPM.xX.X(SPM.Sess(jSess).row, task_cols);
-                    y = DVARS.Sess(jSess).DVARS_ts(4:end-1);
+                    y = DVARS.Sess(jSess).DVARS_ts(valid);
 
                     taskDV = nan(1, size(Xtask,2));
                     for k = 1:size(Xtask,2)
-                        x = Xtask(4:end-1, k);
+                        x = Xtask(valid,k);
                         taskDV(k) = tmfc_corr(y, x);
                     end
 
@@ -278,12 +319,13 @@ for iSub = 1:length(SPM_paths)
 
         elseif exist(fullfile(output_paths{iSub},'SPM.mat'),'file')
             SPM = load(fullfile(output_paths{iSub},'SPM.mat')).SPM;
-            GM = tmfc_extract_GM_residuals(SPM,GM_path,1);
+            GM = tmfc_extract_GM_residuals(SPM,GM_path,1,options.maxmem);
             FD_DVARS_corr = [];
             for jSess = 1:size(SPM.Sess,2)
                 DVARS.Sess(jSess).DVARS_ts = sqrt(mean([zeros(1,size(GM(SPM.Sess(jSess).row,:),2)); diff(GM(SPM.Sess(jSess).row,:))].^2, 2));
-                DVARS.Sess(jSess).DVARS_ts(1:3) = NaN; DVARS.Sess(jSess).DVARS_ts(end) = NaN;
-                DVARS.Sess(jSess).FD_DVARS_corr = tmfc_corr(DVARS.Sess(jSess).DVARS_ts(4:end-1),FD(iSub).Sess(jSess).FD_ts(4:end-1));
+                valid = tmfc_DVARS_valid_scans(SPM,jSess);
+                DVARS.Sess(jSess).DVARS_ts(~valid) = NaN;
+                DVARS.Sess(jSess).FD_DVARS_corr = tmfc_corr(DVARS.Sess(jSess).DVARS_ts(valid),FD(iSub).Sess(jSess).FD_ts(valid));
                 FD_DVARS_corr = [FD_DVARS_corr DVARS.Sess(jSess).FD_DVARS_corr];
                 % ---------------------------------------------------------
                 % Task-DVARS correlations
@@ -311,11 +353,11 @@ for iSub = 1:length(SPM_paths)
                     DVARS.Sess(jSess).task_names = SPM.xX.name(task_cols);
 
                     Xtask = SPM.xX.X(SPM.Sess(jSess).row, task_cols);
-                    y = DVARS.Sess(jSess).DVARS_ts(4:end-1);
+                    y = DVARS.Sess(jSess).DVARS_ts(valid);
 
                     taskDV = nan(1, size(Xtask,2));
                     for k = 1:size(Xtask,2)
-                        x = Xtask(4:end-1, k);
+                        x = Xtask(valid,k);
                         taskDV(k) = tmfc_corr(y, x);
                     end
 
@@ -388,15 +430,67 @@ for iSub = 1:length(SPM_paths)
             disp(['To calculate DVARS after denoising, estimate the updated GLM for: ' FD(iSub).Subject]);
         end
     end
-    try; waitbar(iSub/length(SPM_paths),w,['Subject No. ' num2str(iSub)]); end % Update waitbar
+    if showGUI
+        try; waitbar(iSub/length(SPM_paths),w,['Subject No. ' num2str(iSub)]); end
+    end
 end
-try, if exist('w','var') && ishghandle(w), close(w); end, end
+if showGUI
+    try, if exist('w','var') && ishghandle(w), close(w); end, end
+end
 
-% Load DVARS
+% Load DVARS and update FD-DVARS correlations
 %--------------------------------------------------------------------------
 preDVARS = []; postDVARS = [];
 for iSub = 1:length(SPM_paths)
-    preDVARS(iSub).DVARS = load(fullfile(masks.glm_paths{iSub},'DVARS_before_denoising.mat')).DVARS;
-    try; postDVARS(iSub).DVARS = load(fullfile(masks.glm_paths{iSub},DVARS2_fname)).DVARS; end
+    pre_file = fullfile(masks.glm_paths{iSub},'DVARS_before_denoising.mat');
+    preDVARS(iSub).DVARS = tmfc_load_update_DVARS(pre_file,FD(iSub));
+    if ~isempty(output_paths) || strcmpi(DVARS2_fname,'DVARS_[6HMP].mat')
+        post_file = fullfile(masks.glm_paths{iSub},DVARS2_fname);
+        if exist(post_file,'file')
+            postDVARS(iSub).DVARS = tmfc_load_update_DVARS(post_file,FD(iSub));
+        end
+    end
 end
+end
+
+%--------------------------------------------------------------------------
+% Load DVARS and update FD-DVARS correlations
+%--------------------------------------------------------------------------
+function DVARS = tmfc_load_update_DVARS(filename,FD)
+    DVARS = load(filename,'DVARS').DVARS;
+    old_DVARS = DVARS;
+    FD_DVARS_corr = nan(1,length(DVARS.Sess));
+    for jSess = 1:length(DVARS.Sess)
+        y = DVARS.Sess(jSess).DVARS_ts;
+        x = FD.Sess(jSess).FD_ts;
+        valid = ~isnan(y);
+        DVARS.Sess(jSess).FD_DVARS_corr = tmfc_corr(y(valid),x(valid));
+        FD_DVARS_corr(jSess) = DVARS.Sess(jSess).FD_DVARS_corr;
+    end
+    DVARS.Mean_FD_DVARS_corr = mean(FD_DVARS_corr);
+    [~,idx] = max(abs(FD_DVARS_corr));
+    DVARS.Max_FD_DVARS_corr = FD_DVARS_corr(idx);
+    % Update the file only if correlations have changed
+    if ~isequaln(old_DVARS,DVARS)
+        save(filename,'DVARS');
+    end
+end
+
+%--------------------------------------------------------------------------
+% Exclude the first three and the last scan of each original run
+%--------------------------------------------------------------------------
+function valid = tmfc_DVARS_valid_scans(SPM,jSess)
+    if numel(SPM.Sess) == 1 && numel(SPM.nscan) > 1
+        nscan = SPM.nscan;
+    else
+        nscan = numel(SPM.Sess(jSess).row);
+    end
+
+    valid = false(sum(nscan),1);
+    run_end = cumsum(nscan);
+    run_start = [1 run_end(1:end-1)+1];
+
+    for iRun = 1:numel(nscan)
+        valid(run_start(iRun)+3:run_end(iRun)-1) = true;
+    end
 end

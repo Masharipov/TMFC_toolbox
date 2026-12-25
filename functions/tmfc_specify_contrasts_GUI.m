@@ -1,28 +1,37 @@
-function [tmfc] = tmfc_specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis)
+function [tmfc] = tmfc_specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis,ignored)
 
 % ========= Task-Modulated Functional Connectivity (TMFC) toolbox =========
 %
 % Opens a GUI window to specify contrasts.
 % 
-% FORMAT [tmfc] = tmfc_specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis)
+% FORMAT [tmfc] = tmfc_specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis,ignored)
 %   tmfc               - The tmfc structure (see TMFC.m)
 %   ROI_set_number     - Number of the ROI set in the tmfc structure
 %   TMFC_analysis      - TMFC analysis type:
 %                          1: gPPI
 %                          2: gPPI-FIR
 %                          3: BSC-LSS
-%                          4: BSC-LSS after FIR
+%   ignored            - Optional indices of legacy contrasts without results
+%                        (hidden from the list, but their numbers are preserved)
 %
 % =========================================================================
 % Copyright (C) 2026 Ruslan Masharipov
 % License: GPL-3.0-or-later
 % Contact: masharipov@ihb.spb.ru
 
-existing_contrasts = get_contrasts_info(tmfc,ROI_set_number,TMFC_analysis);
+if nargin < 4
+    ignored = [];
+end
+
+if ~ismember(TMFC_analysis,[1 2 3])
+    error('Unsupported TMFC analysis type.');
+end
+
+[existing_contrasts,nExisting] = get_contrasts_info(tmfc,ROI_set_number,TMFC_analysis,ignored);
 
 if size(existing_contrasts,1) ~= 0 
     % If contrasts are present open GUI
-    tmfc = specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis,existing_contrasts); 
+    tmfc = specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis,existing_contrasts,nExisting); 
 else
     % Show warning if contrasts not generated
     switch(TMFC_analysis)
@@ -32,14 +41,12 @@ else
             warning('gPPI FIR: Default contrasts have not been calculated.');
         case 3
             warning('BSC: Default contrasts have not been calculated.');
-        case 4
-            warning('BSC FIR: Default contrasts have not been calculated.');
     end   
 end
 end
 
 %% =====================[ Specify contrasts GUI ]==========================
-function [tmfc] = specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis,existing_contrasts)
+function [tmfc] = specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis,existing_contrasts,nExisting)
     
     contrasts = struct;
     contrast_count = 1;
@@ -112,7 +119,7 @@ function [tmfc] = specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis,existi
 
         	if ~isfield(contrasts, 'no')
             	% Initial assignment of contrasts
-                contrasts(contrast_count).no = size(existing_contrasts,1)+1;
+                contrasts(contrast_count).no = nExisting+1;
                 contrasts(contrast_count).title = title_contrast;
                 contrasts(contrast_count).weights = str2num(weights_contrast);
 
@@ -122,7 +129,7 @@ function [tmfc] = specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis,existi
                 contrast_count = contrast_count + 1;
             else
                 % Subsequent additions of contrast
-                contrasts(contrast_count).no = size(existing_contrasts,1)+contrast_count;
+                contrasts(contrast_count).no = nExisting+contrast_count;
                 contrasts(contrast_count).title = title_contrast;
                 contrasts(contrast_count).weights = str2num(weights_contrast);
 
@@ -150,8 +157,6 @@ function [tmfc] = specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis,existi
                 nCondOfInterest = length(tmfc.ROI_set(ROI_set_number).contrasts.gPPI_FIR(1).weights);
             case 3
                 nCondOfInterest = length(tmfc.ROI_set(ROI_set_number).contrasts.BSC(1).weights);
-            case 4
-                nCondOfInterest = length(tmfc.ROI_set(ROI_set_number).contrasts.BSC_after_FIR(1).weights);
         end
 
         % Select TXT file
@@ -278,7 +283,7 @@ function [tmfc] = specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis,existi
         % All lines are valid. Add them to the current contrast list.
         % -------------------------------------------------------------
         for iCon = 1:length(imported_contrasts)
-            contrasts(contrast_count).no = size(existing_contrasts,1) + contrast_count;
+            contrasts(contrast_count).no = nExisting + contrast_count;
             contrasts(contrast_count).title = imported_contrasts(iCon).title;
             contrasts(contrast_count).weights = imported_contrasts(iCon).weights;
 
@@ -325,7 +330,7 @@ function [tmfc] = specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis,existi
 
                 % Generation of Strings
                 for iCon = 1:length(contrasts)
-                   contrasts(iCon).no = size(existing_contrasts,1)+iCon;
+                   contrasts(iCon).no = nExisting+iCon;
                    contrast_string = horzcat('No ',num2str(contrasts(iCon).no),' :: ',contrasts(iCon).title,' :: ', 'c = [',num2str(contrasts(iCon).weights),']');
                    new_contrasts = vertcat(new_contrasts, contrast_string);
                 end
@@ -421,7 +426,7 @@ function [tmfc] = specify_contrasts_GUI(tmfc,ROI_set_number,TMFC_analysis,existi
 end
 
 %% ============[ Get info about contrasts from TMFC structure ]============
-function [contrasts_string] = get_contrasts_info(tmfc,ROI_set_number,tmfc_analysis)
+function [contrasts_string,nExisting] = get_contrasts_info(tmfc,ROI_set_number,tmfc_analysis,ignored)
 
     contrasts = {};
     contrasts_string = {};
@@ -457,17 +462,11 @@ function [contrasts_string] = get_contrasts_info(tmfc,ROI_set_number,tmfc_analys
             single_contrast = horzcat('No ',num2str(iCon),' :: ',contrasts{iCon},' :: ', 'c = [',num2str(tmfc.ROI_set(ROI_set_number).contrasts.BSC(iCon).weights),']');
             contrasts_string = vertcat(contrasts_string, single_contrast);
         end
-
-    % BSC_after_FIR -------------------------------------------------------
-    case 4        
-        % Generate list of existing contrasts
-        contrasts = vertcat(contrasts, tmfc.ROI_set(ROI_set_number).contrasts.BSC_after_FIR.title);
-        % Create string of existing contrasts for GUI
-        for iCon = 1:size(contrasts,1)
-            single_contrast = horzcat('No ',num2str(iCon),' :: ',contrasts{iCon},' :: ', 'c = [',num2str(tmfc.ROI_set(ROI_set_number).contrasts.BSC_after_FIR(iCon).weights),']');
-            contrasts_string = vertcat(contrasts_string, single_contrast);
-        end
     end
+
+    % Keep original contrast numbers when hiding legacy contrasts
+    nExisting = size(contrasts_string,1);
+    contrasts_string(ignored) = [];
 end
 
 %% =============[ Specify contrast weights and title GUI ]=================
@@ -493,12 +492,6 @@ function [title,weights] = specify_contrast(tmfc, ROI_set_number,TMFC_analysis)
             nCondOfInterest = length(tmfc.ROI_set(ROI_set_number).contrasts.BSC(1).weights);
             for iCon=1:nCondOfInterest
                 default_contrasts = vertcat(default_contrasts, strcat('C',num2str(iCon),' : ', 32,tmfc.ROI_set(ROI_set_number).contrasts.BSC(iCon).title));   
-            end
-
-        case 4 
-            nCondOfInterest = length(tmfc.ROI_set(ROI_set_number).contrasts.BSC_after_FIR(1).weights);
-            for iCon=1:nCondOfInterest
-                default_contrasts = vertcat(default_contrasts, strcat('C',num2str(iCon),' : ', 32,tmfc.ROI_set(ROI_set_number).contrasts.BSC_after_FIR(iCon).title));   
             end
     end
 
@@ -588,7 +581,8 @@ function [tmfc] = add_new_contrasts(tmfc,contrasts,TMFC_analysis,ROI_set_number)
             existing_contrasts = length(tmfc.ROI_set(ROI_set_number).contrasts.gPPI);
             for iCon = 1:length(contrasts)
                tmfc.ROI_set(ROI_set_number).contrasts.gPPI(existing_contrasts+iCon).title = contrasts(iCon).title;
-               tmfc.ROI_set(ROI_set_number).contrasts.gPPI(existing_contrasts+iCon).weights = contrasts(iCon).weights; 
+               tmfc.ROI_set(ROI_set_number).contrasts.gPPI(existing_contrasts+iCon).weights = contrasts(iCon).weights;
+               tmfc.ROI_set(ROI_set_number).contrasts.gPPI(existing_contrasts+iCon).analysis = tmfc.defaults.analysis; 
             end
 
         case 2
@@ -596,7 +590,8 @@ function [tmfc] = add_new_contrasts(tmfc,contrasts,TMFC_analysis,ROI_set_number)
             existing_contrasts = length(tmfc.ROI_set(ROI_set_number).contrasts.gPPI_FIR);
             for iCon = 1:length(contrasts)
                tmfc.ROI_set(ROI_set_number).contrasts.gPPI_FIR(existing_contrasts+iCon).title = contrasts(iCon).title;
-               tmfc.ROI_set(ROI_set_number).contrasts.gPPI_FIR(existing_contrasts+iCon).weights = contrasts(iCon).weights; 
+               tmfc.ROI_set(ROI_set_number).contrasts.gPPI_FIR(existing_contrasts+iCon).weights = contrasts(iCon).weights;
+               tmfc.ROI_set(ROI_set_number).contrasts.gPPI_FIR(existing_contrasts+iCon).analysis = tmfc.defaults.analysis; 
             end
 
         case 3
@@ -604,15 +599,8 @@ function [tmfc] = add_new_contrasts(tmfc,contrasts,TMFC_analysis,ROI_set_number)
             existing_contrasts = length(tmfc.ROI_set(ROI_set_number).contrasts.BSC);
             for iCon = 1:length(contrasts)
                tmfc.ROI_set(ROI_set_number).contrasts.BSC(existing_contrasts+iCon).title = contrasts(iCon).title;
-               tmfc.ROI_set(ROI_set_number).contrasts.BSC(existing_contrasts+iCon).weights = contrasts(iCon).weights; 
-            end
-
-        case 4
-            % BSC FIR
-            existing_contrasts = length(tmfc.ROI_set(ROI_set_number).contrasts.BSC_after_FIR);
-            for iCon = 1:length(contrasts)
-               tmfc.ROI_set(ROI_set_number).contrasts.BSC_after_FIR(existing_contrasts+iCon).title = contrasts(iCon).title;
-               tmfc.ROI_set(ROI_set_number).contrasts.BSC_after_FIR(existing_contrasts+iCon).weights = contrasts(iCon).weights; 
+               tmfc.ROI_set(ROI_set_number).contrasts.BSC(existing_contrasts+iCon).weights = contrasts(iCon).weights;
+               tmfc.ROI_set(ROI_set_number).contrasts.BSC(existing_contrasts+iCon).analysis = tmfc.defaults.analysis; 
             end
     end   
 end

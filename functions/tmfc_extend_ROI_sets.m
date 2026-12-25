@@ -1,4 +1,4 @@
-function [tmfc] = tmfc_extend_ROI_sets(tmfc)
+function [tmfc,run_info] = tmfc_extend_ROI_sets(tmfc,mode,ROI_set_numbers)
 
 % ========= Task-Modulated Functional Connectivity (TMFC) toolbox =========
 %
@@ -12,9 +12,22 @@ function [tmfc] = tmfc_extend_ROI_sets(tmfc)
 % License: GPL-3.0-or-later
 % Contact: masharipov@ihb.spb.ru
 
+% Optional mode: 'SEQ', 'PAR_SUB', 'PAR_ROI' or 'AUTO'.
+% Optional run_info contains one entry for each ROI set actually processed.
+if nargin < 2 || isempty(mode), mode = 'AUTO'; end
+if ~ischar(mode) || ~any(strcmpi(mode,{'AUTO','SEQ','PAR_SUB','PAR_ROI'}))
+    error('tmfc_extend_ROI_sets:Mode','Invalid ROI computation mode.');
+end
+run_info = struct([]);
+
 % Nothing to extend
 if ~isfield(tmfc,'ROI_set') || isempty(tmfc.ROI_set)
     return;
+end
+
+% Extend all ROI sets by default
+if nargin < 3 || isempty(ROI_set_numbers)
+    ROI_set_numbers = 1:length(tmfc.ROI_set);
 end
 
 if ~isfield(tmfc,'subjects') || isempty(tmfc.subjects)
@@ -22,6 +35,12 @@ if ~isfield(tmfc,'subjects') || isempty(tmfc.subjects)
 end
 
 nSub = length(tmfc.subjects);
+GUI = usejava('desktop') && ~isempty(findobj(0,'Type','figure','Tag','TMFC_GUI')) && ...
+    (~isfield(tmfc,'defaults') || ~isfield(tmfc.defaults,'headless') || ...
+    isempty(tmfc.defaults.headless) || ~tmfc.defaults.headless);
+if GUI
+    cleanupObj = onCleanup(@unfreeze_after_ctrl_c);
+end
 
 % Backward compatibility: subject names
 if ~isfield(tmfc.subjects,'name')
@@ -36,14 +55,7 @@ else
     session_mode = tmfc.session_mode;
 end
 
-if ~isfield(tmfc,'defaults') || ~isfield(tmfc.defaults,'parallel') || isempty(tmfc.defaults.parallel)
-    parallel = 0;
-else
-    parallel = tmfc.defaults.parallel;
-end
-
-
-for iSet = 1:length(tmfc.ROI_set)
+for iSet = ROI_set_numbers(:)'
 
     ROI_set = tmfc.ROI_set(iSet);
     ROI_set_name = ROI_set.set_name;
@@ -94,12 +106,6 @@ for iSet = 1:length(tmfc.ROI_set)
         continue;
     end
     
-    % ---------------------------------------------------------------------
-    % Reference space
-    SPM_ref = load(tmfc.subjects(1).path).SPM;
-    XYZ = SPM_ref.xVol.XYZ;
-    XYZmm = SPM_ref.xVol.M(1:3,:)*[XYZ; ones(1,size(XYZ,2))];
-    
     % =====================================================================
     % Check subject-specific ROI paths
     % =====================================================================
@@ -131,6 +137,9 @@ for iSet = 1:length(tmfc.ROI_set)
     end
 
     % ---------------------------------------------------------------------
+    % Check ROI output file names for conflicts
+    tmfc_compute_ROI_masks(tmfc,ROI_set);
+
     % Detect missing ROI masks
     needs_mask = false(nROI,nSub);
 
@@ -148,29 +157,21 @@ for iSet = 1:length(tmfc.ROI_set)
                 current_path = ROI_set.ROIs(iROI).path_masked(iSub).subjects;
             end
 
-            % Reuse an existing mask only if its path and valid subject-specific
-            % ROI size metadata are stored in the project
-            has_size = isfield(ROI_set.ROIs(iROI),'raw_size_subjects') && ...
-                isfield(ROI_set.ROIs(iROI),'masked_size_subjects') && ...
-                isfield(ROI_set.ROIs(iROI),'masked_size_percents_subjects') && ...
-                numel(ROI_set.ROIs(iROI).raw_size_subjects) >= iSub && ...
-                numel(ROI_set.ROIs(iROI).masked_size_subjects) >= iSub && ...
-                numel(ROI_set.ROIs(iROI).masked_size_percents_subjects) >= iSub;
-            if has_size
-                has_size = isfinite(ROI_set.ROIs(iROI).raw_size_subjects(iSub)) && ...
-                    isfinite(ROI_set.ROIs(iROI).masked_size_subjects(iSub)) && ...
-                    ROI_set.ROIs(iROI).masked_size_subjects(iSub) > 0 && ...
-                    isfinite(ROI_set.ROIs(iROI).masked_size_percents_subjects(iSub));
-            end
-
-            % Keep an existing valid path
-            if ~isempty(current_path) && exist(current_path,'file') && has_size
+            % Keep an existing ROI mask
+            if ~isempty(current_path) && tmfc_mask_exists(current_path)
                 continue;
             end
 
-            % Recreate the ROI mask for a new subject, even if the file already exists
+            % Initialize missing subject-specific paths
+            if ~isfield(ROI_set.ROIs(iROI),'path_masked') || isempty(ROI_set.ROIs(iROI).path_masked)
+                ROI_set.ROIs(iROI).path_masked = struct('subjects',{});
+            end
+
+            % Restore the expected subject-specific ROI path
             ROI_set.ROIs(iROI).path_masked(iSub).subjects = expected_path;
-            needs_mask(iROI,iSub) = true;
+
+            % Create or recreate the ROI mask only if it is missing
+            needs_mask(iROI,iSub) = ~tmfc_mask_exists(expected_path);
         end
     end
 
@@ -191,6 +192,7 @@ for iSet = 1:length(tmfc.ROI_set)
                     missing_size = ...
                         ~isfinite(ROI_set.ROIs(iROI).raw_size_subjects(iSub)) || ...
                         ~isfinite(ROI_set.ROIs(iROI).masked_size_subjects(iSub)) || ...
+                        ROI_set.ROIs(iROI).masked_size_subjects(iSub) <= 0 || ...
                         ~isfinite(ROI_set.ROIs(iROI).masked_size_percents_subjects(iSub));
                 end
 
@@ -223,328 +225,15 @@ for iSet = 1:length(tmfc.ROI_set)
     end
 
     % =====================================================================
-    % Calculate F contrasts for moving ROIs
+    % Create missing ROI masks and calculate sizes
     % =====================================================================
-    if strcmp(ROI_type,'moving_spheres_inside_fixed_spheres') || strcmp(ROI_type,'moving_spheres_inside_binary_images')
-
-        contrast_idx = nan(nSub,1);
-
-        for iSub = subjects_to_extend
-            SPM = load(tmfc.subjects(iSub).path).SPM;
-            cond_col = tmfc_get_F_contrast_columns(SPM,conditions,session_mode);
-            weights = zeros(length(cond_col),size(SPM.xX.X,2));
-
-            for iCond = 1:length(cond_col)
-                weights(iCond,cond_col(iCond)) = 1;
-            end
-
-            % Check whether the same F contrast already exists
-            idx = [];
-
-            if isfield(SPM,'xCon') && ~isempty(SPM.xCon)
-                idx = find(arrayfun(@(c) isequal(c.c,weights') && isfield(c,'STAT') && strcmpi(c.STAT,'F'), SPM.xCon),1,'first');
-                nCon = numel(SPM.xCon);
-            else
-                nCon = 0;
-            end
-
-            % Create F contrast only if missing
-            if isempty(idx)
-                matlabbatch = [];
-                matlabbatch{1}.spm.stats.con.spmmat = {tmfc.subjects(iSub).path};
-                matlabbatch{1}.spm.stats.con.consess{1}.fcon.name = 'F_omnibus';
-                matlabbatch{1}.spm.stats.con.consess{1}.fcon.weights = weights;
-                matlabbatch{1}.spm.stats.con.consess{1}.fcon.sessrep = 'none';
-                matlabbatch{1}.spm.stats.con.delete = 0;
-                spm_get_defaults('cmdline',true);
-                spm_jobman('run',matlabbatch);
-                idx = nCon + 1;
-            end
-
-            contrast_idx(iSub) = idx;
-        end
-    end
-
-    % =====================================================================
-    % Fixed spheres: create temporary common sphere images
-    % =====================================================================
-    if strcmp(ROI_type,'fixed_spheres')
-        fixed_raw_size = nan(nROI,1);
-        for iROI = 1:nROI
-            sphere_path = fullfile(tmfc.project_path,'ROI_sets',ROI_set_name,'Masked_ROIs',[ROI_set.ROIs(iROI).name '.nii']);
-            if exist(sphere_path,'file')
-                delete(sphere_path);
-            end
-            job.spmmat = {tmfc.subjects(1).path};
-            job.name = fullfile(tmfc.project_path,'ROI_sets',ROI_set_name,'Masked_ROIs',ROI_set.ROIs(iROI).name);
-            job.roi{1}.sphere.centre = [ROI_set.ROIs(iROI).X ROI_set.ROIs(iROI).Y ROI_set.ROIs(iROI).Z];
-            job.roi{1}.sphere.radius = ROI_set.ROIs(iROI).radius;
-            job.roi{1}.sphere.move.fixed = 1;
-            job.expression = 'i1';
-            tmfc_create_spheres(job);
-            binary_mask = spm_data_read(sphere_path,'xyz',XYZ);
-            fixed_raw_size(iROI) = nnz(binary_mask);
-            clear job
-        end
-    end
-
-    % =====================================================================
-    % Centroids of binary masks used as initial centers for moving spheres
-    % =====================================================================
-    if strcmp(ROI_type,'moving_spheres_inside_binary_images')
-        centre = struct;
-        for iROI = 1:nROI
-            binary_mask = spm_data_read(ROI_set.ROIs(iROI).path,'xyz',XYZ);
-            coord = XYZmm(:,binary_mask ~= 0);
-            centre(iROI).X = mean(coord(1,:));
-            centre(iROI).Y = mean(coord(2,:));
-            centre(iROI).Z = mean(coord(3,:));
-        end
-    end
-
-    % =====================================================================
-    % Extend ROI set for each subject requiring processing
-    % =====================================================================
-    new_raw_size = nan(nROI,length(subjects_to_extend));
-    new_masked_size = nan(nROI,length(subjects_to_extend));
-    new_percent = nan(nROI,length(subjects_to_extend));
-
-    if strcmp(ROI_type,'fixed_spheres')
-        new_raw_size(:,:) = repmat(fixed_raw_size,1,length(subjects_to_extend));
-    end
-
-    for iNew = 1:length(subjects_to_extend)
-        iSub = subjects_to_extend(iNew);
-        input_images = cell(2,1);
-        input_images{1} = sub_mask{iSub};
-
-        % Remove existing ROI masks scheduled for recreation
-        for iROI = 1:nROI
-            if needs_mask(iROI,iSub)
-                stale_mask = ROI_set.ROIs(iROI).path_masked(iSub).subjects;
-                if exist(stale_mask,'file')
-                    fprintf('TMFC: Recreating ROI mask: %s\n',stale_mask);
-                    delete(stale_mask);
-                end
-            end
-        end
-
-        switch ROI_type
-            % =============================================================
-            case {'binary_images','subject_specific_binary_images'}
-                for iROI = 1:nROI
-                    if ~needs_process(iROI,iSub)
-                        continue;
-                    end
-                    if strcmp(ROI_type,'subject_specific_binary_images')
-                        ROI_path = ROI_set.ROIs(iROI).path(iSub).subjects;
-                    else
-                        ROI_path = ROI_set.ROIs(iROI).path;
-                    end
-                    ROI_mask = ROI_set.ROIs(iROI).path_masked(iSub).subjects;
-                    % Calculate ROI size before masking
-                    new_raw_size(iROI,iNew) = tmfc_resliced_ROI_size(ROI_path,sub_mask{iSub});
-                    % Mask ROI by individual subject mask
-                    if needs_mask(iROI,iSub)
-                        input_images{2} = ROI_path;
-                        spm_imcalc(input_images,ROI_mask,'(i1>0).*(i2>0)',{0,0,1,2});
-                    end
-                    % Calculate ROI size after masking
-                    binary_mask = spm_data_read(ROI_mask,'xyz',XYZ);
-                    new_masked_size(iROI,iNew) = nnz(binary_mask);
-                end
-
-            % =============================================================
-            case 'fixed_spheres'
-                for iROI = 1:nROI
-                    if ~needs_process(iROI,iSub)
-                        continue;
-                    end
-                    sphere_path = fullfile(tmfc.project_path,'ROI_sets',ROI_set_name,'Masked_ROIs',[ROI_set.ROIs(iROI).name '.nii']);
-                    ROI_mask = ROI_set.ROIs(iROI).path_masked(iSub).subjects;
-                    % Mask ROI by individual subject mask
-                    if needs_mask(iROI,iSub)
-                        input_images{2} = sphere_path;
-                        spm_imcalc(input_images,ROI_mask,'(i1>0).*(i2>0)',{0,0,1,2});
-                    end
-                    % Calculate ROI size after masking
-                    binary_mask = spm_data_read(ROI_mask,'xyz',XYZ);
-                    new_masked_size(iROI,iNew) = nnz(binary_mask);
-                end
-
-            % =============================================================
-            case 'moving_spheres_inside_fixed_spheres'
-                jobs = cell(1,nROI);
-                for iROI = 1:nROI
-                    if ~needs_process(iROI,iSub)
-                        continue;
-                    end
-                    job.spmmat = {tmfc.subjects(iSub).path};
-                    job.name = fullfile(tmfc.project_path,'ROI_sets',ROI_set_name,'Masked_ROIs',tmfc.subjects(iSub).name,ROI_set.ROIs(iROI).name);
-                    job.roi{1}.spm.spmmat = {tmfc.subjects(iSub).path};
-                    job.roi{1}.spm.contrast = contrast_idx(iSub);
-                    job.roi{1}.spm.conjunction = 1;
-                    job.roi{1}.spm.threshdesc = 'none';
-                    job.roi{1}.spm.thresh = Fthresh;
-                    job.roi{1}.spm.extent = 0;
-                    job.roi{1}.spm.mask = struct('contrast',{},'thresh',{},'mtype',{});
-                    job.roi{2}.sphere.centre = [ROI_set.ROIs(iROI).X ROI_set.ROIs(iROI).Y ROI_set.ROIs(iROI).Z];
-                    job.roi{2}.sphere.radius = ROI_set.ROIs(iROI).fixed_radius;
-                    job.roi{2}.sphere.move.fixed = 1;
-                    job.roi{3}.sphere.centre = [ROI_set.ROIs(iROI).X ROI_set.ROIs(iROI).Y ROI_set.ROIs(iROI).Z];
-                    job.roi{3}.sphere.radius = ROI_set.ROIs(iROI).moving_radius;
-                    job.roi{3}.sphere.move.global.spm = 1;
-                    job.roi{3}.sphere.move.global.mask = 'i2';
-                    if Fmask == 0
-                        job.expression = 'i3';
-                    else
-                        job.expression = 'i1&i3';
-                    end
-                    jobs{iROI} = job;
-                    clear job
-                end
-
-                if parallel == 0
-                    for iROI = 1:nROI
-                        if ~isempty(jobs{iROI})
-                            tmfc_create_spheres(jobs{iROI});
-                        end
-                    end
-                else
-                    parfor iROI = 1:nROI
-                        if ~isempty(jobs{iROI})
-                            tmfc_create_spheres(jobs{iROI});
-                        end
-                    end
-                end
-
-                for iROI = 1:nROI
-                    if ~needs_process(iROI,iSub)
-                        continue;
-                    end
-                    sphere_path = fullfile(tmfc.project_path,'ROI_sets',ROI_set_name,'Masked_ROIs',tmfc.subjects(iSub).name,[ROI_set.ROIs(iROI).name '.nii']);
-                    ROI_mask = ROI_set.ROIs(iROI).path_masked(iSub).subjects;
-                    % Calculate ROI size before masking
-                    binary_mask = spm_data_read(sphere_path,'xyz',XYZ);
-                    new_raw_size(iROI,iNew) = nnz(binary_mask);
-                    % Mask ROI by individual subject mask
-                    if needs_mask(iROI,iSub)
-                        input_images{2} = sphere_path;
-                        spm_imcalc(input_images,ROI_mask,'(i1>0).*(i2>0)',{0,0,1,2});
-                    end
-                    delete(sphere_path);
-                    % Calculate ROI size after masking
-                    binary_mask = spm_data_read(ROI_mask,'xyz',XYZ);
-                    new_masked_size(iROI,iNew) = nnz(binary_mask);
-                end
-
-                clear jobs
-
-            % =============================================================
-            case 'moving_spheres_inside_binary_images'
-                jobs = cell(1,nROI);
-                for iROI = 1:nROI
-                    if ~needs_process(iROI,iSub)
-                        continue;
-                    end
-                    job.spmmat = {tmfc.subjects(iSub).path};
-                    job.name = fullfile(tmfc.project_path,'ROI_sets',ROI_set_name,'Masked_ROIs',tmfc.subjects(iSub).name,ROI_set.ROIs(iROI).name);
-                    job.roi{1}.spm.spmmat = {''};
-                    job.roi{1}.spm.contrast = contrast_idx(iSub);
-                    job.roi{1}.spm.conjunction = 1;
-                    job.roi{1}.spm.threshdesc = 'none';
-                    job.roi{1}.spm.thresh = Fthresh;
-                    job.roi{1}.spm.extent = 0;
-                    job.roi{1}.spm.mask = struct('contrast',{},'thresh',{},'mtype',{});
-                    job.roi{2}.mask.image = {ROI_set.ROIs(iROI).path};
-                    job.roi{2}.mask.threshold = 0.1;
-                    job.roi{3}.sphere.centre = [centre(iROI).X centre(iROI).Y centre(iROI).Z];
-                    job.roi{3}.sphere.radius = ROI_set.ROIs(iROI).radius;
-                    job.roi{3}.sphere.move.global.spm = 1;
-                    job.roi{3}.sphere.move.global.mask = 'i2';
-                    if Fmask == 0
-                        job.expression = 'i2&i3';
-                    else
-                        job.expression = 'i1&i2&i3';
-                    end
-                    jobs{iROI} = job;
-                    clear job
-                end
-
-                if parallel == 0
-                    for iROI = 1:nROI
-                        if ~isempty(jobs{iROI})
-                            tmfc_create_spheres(jobs{iROI});
-                        end
-                    end
-                else
-                    parfor iROI = 1:nROI
-                        if ~isempty(jobs{iROI})
-                            tmfc_create_spheres(jobs{iROI});
-                        end
-                    end
-                end
-                
-                for iROI = 1:nROI
-                    if ~needs_process(iROI,iSub)
-                        continue;
-                    end
-                    sphere_path = fullfile(tmfc.project_path,'ROI_sets',ROI_set_name,'Masked_ROIs',tmfc.subjects(iSub).name,[ROI_set.ROIs(iROI).name '.nii']);
-                    ROI_mask = ROI_set.ROIs(iROI).path_masked(iSub).subjects;
-                    % Calculate ROI size before masking
-                    binary_mask = spm_data_read(sphere_path,'xyz',XYZ);
-                    new_raw_size(iROI,iNew) = nnz(binary_mask);
-                    % Mask ROI by individual subject mask
-                    if needs_mask(iROI,iSub)
-                        input_images{2} = sphere_path;
-                        spm_imcalc(input_images,ROI_mask,'(i1>0).*(i2>0)',{0,0,1,2});
-                    end
-                    delete(sphere_path);
-                    % Calculate ROI size after masking
-                    binary_mask = spm_data_read(ROI_mask,'xyz',XYZ);
-                    new_masked_size(iROI,iNew) = nnz(binary_mask);
-                end
-
-                clear jobs
-
-            otherwise
-                error('Unknown ROI type: %s',ROI_type);
-        end
-
-        % Calculate proportional ROI size
-        for iROI = 1:nROI
-            if ~needs_process(iROI,iSub)
-                continue;
-            end
-            if new_raw_size(iROI,iNew) > 0
-                new_percent(iROI,iNew) = 100*new_masked_size(iROI,iNew)/new_raw_size(iROI,iNew);
-            else
-                new_percent(iROI,iNew) = 0;
-            end
-
-            % Existing ROI sets cannot silently lose an ROI after adding subjects
-            if new_masked_size(iROI,iNew) == 0
-                ROI_mask = ROI_set.ROIs(iROI).path_masked(iSub).subjects;
-                if exist(ROI_mask,'file')
-                    delete(ROI_mask);
-                end
-                error(['ROI "%s" is empty after masking for subject "%s". ' ...
-                    'The subject cannot be added to the "%s" ROI set automatically.'], ...
-                    ROI_set.ROIs(iROI).name,tmfc.subjects(iSub).name,ROI_set_name);
-            end
-        end
-    end
-
-    % ---------------------------------------------------------------------
-    % Delete temporary fixed sphere images
-    if strcmp(ROI_type,'fixed_spheres')
-        for iROI = 1:nROI
-            sphere_path = fullfile(tmfc.project_path,'ROI_sets',ROI_set_name,'Masked_ROIs',[ROI_set.ROIs(iROI).name '.nii']);
-            if exist(sphere_path,'file')
-                delete(sphere_path);
-            end
-        end
-    end
+    [new_raw_size,new_masked_size,new_centre,info] = tmfc_compute_ROI_masks( ...
+        tmfc,ROI_set,sub_mask,subjects_to_extend,needs_process,needs_mask, ...
+        session_mode,mode,GUI,true,'tmfc_extend_ROI_sets');
+    run_info = [run_info info];
+    new_percent = zeros(size(new_raw_size));
+    valid = new_raw_size > 0;
+    new_percent(valid) = 100*new_masked_size(valid)./new_raw_size(valid);
 
     % =====================================================================
     % Update ROI summary metadata
@@ -586,13 +275,15 @@ for iSet = 1:length(tmfc.ROI_set)
             sub_Z = nan(nSub,1);
 
             for jSub = 1:nSub
-                binary_mask = spm_data_read(ROI_set.ROIs(iROI).path_masked(jSub).subjects,'xyz',XYZ);
-                coord = XYZmm(:,binary_mask ~= 0);
-                if ~isempty(coord)
-                    sub_X(jSub) = mean(coord(1,:));
-                    sub_Y(jSub) = mean(coord(2,:));
-                    sub_Z(jSub) = mean(coord(3,:));
+                k = find(subjects_to_extend == jSub,1);
+                if ~isempty(k) && needs_process(iROI,jSub)
+                    coord = new_centre(:,iROI,k);
+                else
+                    [~,coord] = tmfc_ROI_size_and_centre(ROI_set.ROIs(iROI).path_masked(jSub).subjects);
                 end
+                sub_X(jSub) = coord(1);
+                sub_Y(jSub) = coord(2);
+                sub_Z(jSub) = coord(3);
             end
 
             ROI_set.ROIs(iROI).X = mean(sub_X(isfinite(sub_X)));
@@ -601,80 +292,64 @@ for iSet = 1:length(tmfc.ROI_set)
             clear sub_X sub_Y sub_Z
         end
     end
+    % Warn about newly processed single-voxel ROIs
+    nSingle = nnz(new_masked_size == 1);
+    if nSingle > 0
+        msg = sprintf(['ROI set "%s": %d single-voxel ROI mask(s) after masking.\n\n' ...
+            'To avoid numerical instability in gPPI and gPPI-FIR, single-voxel seeds ' ...
+            'are excluded from ReML covariance estimation, but remain in the connectivity analysis.'], ...
+            ROI_set_name,nSingle);
+        warning('tmfc_extend_ROI_sets:SingleVoxelROI','%s',msg);
+        if GUI
+            uiwait(warndlg(msg,'Single-voxel ROIs','modal'));
+        end
+    end
+
     tmfc.ROI_set(iSet) = ROI_set;
 end
-
 end
-
 
 % =========================================================================
 %                               Subfunctions
 % =========================================================================
 
-%% Calculate number of non-zero voxels after reslicing ROI to subject mask
-function nVoxel = tmfc_resliced_ROI_size(ROI_path,subject_mask_path)
-
-subject_mask = spm_vol(subject_mask_path);
-ROI_mask = spm_vol(ROI_path);
-Y = zeros(subject_mask.dim(1:3));
-
-for p = 1:subject_mask.dim(3)
-    B = spm_matrix([0 0 -p 0 0 0 1 1 1]);
-    X = zeros(1,prod(subject_mask.dim(1:2)));
-    M = inv(B * inv(subject_mask.mat) * ROI_mask.mat);
-    d = spm_slice_vol(ROI_mask,M,subject_mask.dim(1:2),1);
-    d(isnan(d)) = 0;
-    X(1,:) = d(:)';
-    Y(:,:,p) = reshape(X,subject_mask.dim(1:2));
-end
-
-nVoxel = nnz(Y);
-
-end
-
-%% Get design-matrix columns used for omnibus F contrast
-function cond_col = tmfc_get_F_contrast_columns(SPM,conditions,session_mode)
-
-cond_col = [];
-
-for iCond = 1:numel(conditions)
-
-    if strcmp(session_mode,'repeated')
-        sess_list = 1:length(SPM.Sess);
-    else
-        sess_list = conditions(iCond).sess;
-    end
-
-    for sess = sess_list
-        cond = conditions(iCond).number;
-        pmod = conditions(iCond).pmod;
-
-        FCi = SPM.Sess(sess).Fc(cond).i;
-
-        % Parametric modulators
-        if isfield(SPM.Sess(sess).Fc(cond),'p')
-            FCp = SPM.Sess(sess).Fc(cond).p;
-            FCi = FCi(FCp == pmod);
+%--------------------------------------------------------------------------
+% Calculate ROI size and centroid coordinates
+%--------------------------------------------------------------------------
+function [nVoxel,centre] = tmfc_ROI_size_and_centre(ROI_path)
+    V = spm_vol(ROI_path);
+    Y = spm_read_vols(V);
+    idx = find(Y > 0);
+    nVoxel = numel(idx);
+    
+    if nargout > 1
+        centre = nan(3,1);
+        if nVoxel > 0
+            [x,y,z] = ind2sub(V.dim,idx);
+            centre = V.mat(1:3,:)*[mean(x); mean(y); mean(z); 1];
         end
-
-        % HRF derivatives
-        if isfield(conditions,'bf') && ...
-                ~isempty(conditions(iCond).bf)
-
-            bf = conditions(iCond).bf;
-
-            if bf > numel(FCi)
-                error('Basis function %d does not exist for condition "%s".', ...
-                    bf,conditions(iCond).name);
-            end
-
-            FCi = FCi(bf);
-        end
-
-        cond_col = [cond_col,SPM.Sess(sess).col(FCi)];
     end
 end
 
-cond_col = sort(unique(cond_col));
+%--------------------------------------------------------------------------
+% Check existence of a previously generated ROI image
+%--------------------------------------------------------------------------
+function ok = tmfc_mask_exists(mask_path)
+    d = dir(mask_path);
+    ok = numel(d) == 1 && ~d.isdir && d.bytes > 0;
+end
 
+%--------------------------------------------------------------------------
+% Close progress bars and restore GUI controls
+%--------------------------------------------------------------------------
+function unfreeze_after_ctrl_c    
+    try
+        delete(findall(0,'type','figure','Tag','tmfc_waitbar'));
+        GUI = guidata(findobj('Tag','TMFC_GUI'));
+        set([GUI.TMFC_GUI_B1, GUI.TMFC_GUI_B2, GUI.TMFC_GUI_B3, GUI.TMFC_GUI_B4,...
+           GUI.TMFC_GUI_B5a, GUI.TMFC_GUI_B5b, GUI.TMFC_GUI_B6, GUI.TMFC_GUI_B7,...
+           GUI.TMFC_GUI_B8, GUI.TMFC_GUI_B9,...
+           GUI.TMFC_GUI_B12a,GUI.TMFC_GUI_B12b,GUI.TMFC_GUI_B13a,GUI.TMFC_GUI_B13b,...
+           GUI.TMFC_GUI_B14a, GUI.TMFC_GUI_B14b], 'Enable', 'on');
+    end
 end

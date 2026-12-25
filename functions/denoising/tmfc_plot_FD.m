@@ -122,13 +122,20 @@ function plot_data(FD_threshold,iSub)
         sess = [sess; sess_sum + 1];
     end
 
+    % Identify concatenated run boundaries
+    nRuns = length(FD(iSub).Sess);
+    if isfield(FD,'nscan') && nRuns == 1 && numel(FD(iSub).nscan) > 1
+        nRuns = numel(FD(iSub).nscan);
+        sess = [0; cumsum(FD(iSub).nscan(:))+1];
+    end
+
     % Plot FD time-series
     S = plot(ax_frame, FD_ts,'Color',[0 0.447 0.7410]); 
     xlim(ax_frame,'tight'); x = xlim(ax_frame); y = ylim(ax_frame); 
     hold(ax_frame,'on');
 
     % Plot sessions
-    for jSess = 1:length(FD(iSub).Sess)
+    for jSess = 1:nRuns
         if jSess>1
             plot(ax_frame, [sess(jSess) sess(jSess)],[y(1) y(2)],'-k'); 
         end

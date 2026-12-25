@@ -9,7 +9,7 @@ function [conditions] = tmfc_conditions_GUI(SPM_path,input_case,session_mode)
 %   input_case        - Selection mode (three options):
 %                       1 = Specify ROI set
 %                       2 = gPPI and gPPI-FIR
-%                       3 = LSS and LSS after FIR
+%                       3 = LSS
 %   session_mode      - 'strict' or 'repeated'
 %
 % =========================================================================
@@ -76,9 +76,9 @@ function [conditions] = conditions_GUI(all_cond,input_case,session_mode)
 
     if isunix; fontscale0 = 0.9; else; fontscale0 = 1; end
 
-    cond_MW_S1  = uicontrol(conditions_MW,'Style','text','String', 'Select conditions of interest','Units', 'normalized', 'Position',[0.270 0.93 0.490 0.05],'fontunits','normalized', 'fontSize', 0.50*fontscale0,'backgroundcolor','w');
-    cond_MW_S2  = uicontrol(conditions_MW,'Style','text','String', 'All conditions:','Units', 'normalized', 'Position',[0.045 0.88 0.450 0.05],'HorizontalAlignment', 'left','fontunits','normalized', 'fontSize', 0.50,'backgroundcolor','w');
-    cond_MW_S3  = uicontrol(conditions_MW,'Style','text','String', 'Conditions of interest:','Units', 'normalized', 'Position',[0.045 0.425 0.450 0.05],'HorizontalAlignment', 'left','fontunits','normalized', 'fontSize', 0.50,'backgroundcolor','w');
+    cond_MW_S1  = uicontrol(conditions_MW,'Style','text','String', 'Select conditions of interest','Units', 'normalized', 'Position',[0.270 0.93 0.490 0.05],'fontunits','points', 'fontSize',11,'backgroundcolor','w');
+    cond_MW_S2  = uicontrol(conditions_MW,'Style','text','String', 'All conditions:','Units', 'normalized', 'Position',[0.045 0.88 0.450 0.05],'HorizontalAlignment', 'left','fontunits','points', 'fontSize', 11,'backgroundcolor','w');
+    cond_MW_S3  = uicontrol(conditions_MW,'Style','text','String', 'Conditions of interest:','Units', 'normalized', 'Position',[0.045 0.425 0.450 0.05],'HorizontalAlignment', 'left','fontunits','points', 'fontSize',11,'backgroundcolor','w');
     cond_MW_LB1 = uicontrol(conditions_MW , 'Style', 'listbox', 'String', cond_L1,'Max', 1000,'Units', 'normalized', 'Position',[0.045 0.59 0.900 0.300],'fontunits','points', 'fontSize', 11,'Value', [],'callback', @MW_LB1_select);
     cond_MW_LB2 = uicontrol(conditions_MW , 'Style', 'listbox', 'String', cond_L2,'Max', 1000,'Units', 'normalized', 'Position',[0.045 0.135 0.900 0.300],'fontunits','points', 'fontSize', 11,'Value', [],'callback', @MW_LB2_select);
 

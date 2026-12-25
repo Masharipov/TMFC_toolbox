@@ -1,6 +1,6 @@
 function options = tmfc_denoise_options_GUI(saved_options)
 
-% =[Task-Modulated Functional Connectivity (TMFC) Denoise Toolbox v1.5.1]=
+% =[Task-Modulated Functional Connectivity (TMFC) Denoise Toolbox v1.6.0]=
 % 
 % Opens a GUI to select denoising options.
 % Optional saved_options struct initializes the GUI with previously selected settings.
@@ -28,6 +28,8 @@ options.spikeregFDthr = 0.5;
 options.WM_CSF = 'none';
 options.GSR = 'none';
 options.parallel = 0;
+options.nWorkers = 4;
+options.maxmem = 2^32;
 
 
 % Optional: start from a previously saved configuration.
@@ -62,11 +64,11 @@ set_rWLS = {'None', 'Apply rWLS for model estimation'};
 set_SR = {'None','Add spike regressors'};
 set_WM_CSF = {'None','Add WM and CSF signals (2Phys)','Add WM and CSF signals along with their temporal derivatives (4Phys)','Add WM and CSF signals, 2 derivatives, and 4 quadratic terms (8Phys)'};
 set_GSR = {'None','Add whole-brain signal (GSR)','Add whole-brain signal and its temporal derivative (2GSR)','Add whole-brain signal, its temporal derivative, and 2 quadratic terms (4GSR)'};
-set_PAR = {'None','Enable parallel computations'};
+set_PAR = {'None','Enabled'};
 
-tmfc_DN_GUI = figure('Name','TMFC denoise v1.5.1','MenuBar', 'none', 'ToolBar', 'none','NumberTitle', 'off', ...
+tmfc_DN_GUI = figure('Name','TMFC denoise v1.6.0','MenuBar', 'none', 'ToolBar', 'none','NumberTitle', 'off', ...
     'Units', 'normalized', 'Position', [0.345 0.062 0.310 0.850], 'color', 'w', 'Tag', 'TMFC_DN_GUI','resize','on', ...
-    'CloseRequestFcn',@close_options_GUI);
+    'CloseRequestFcn',@close_options_GUI,'Visible','off');
 
 movegui(tmfc_DN_GUI,'center');
 
@@ -127,9 +129,24 @@ DN_WM_CSM_pop = uicontrol(tmfc_DN_GUI,'Style','popupmenu','String',set_WM_CSF,'U
 DN_GSR_txt = uicontrol(tmfc_DN_GUI,'Style','text','String','Global signal regression (GSR)','Units','normalized','Position',[0.048 0.209 0.90 0.021],'fontunits','normalized','fontsize',0.80,'HorizontalAlignment','left','fontweight','bold','backgroundcolor','w');
 DN_GSR_pop = uicontrol(tmfc_DN_GUI,'Style','popupmenu','String',set_GSR,'Units','normalized','Position',[0.048 0.13 0.90 0.073],'fontunits','normalized','fontsize',0.208);
 
-% Parallel computations
-DN_PAR_txt = uicontrol(tmfc_DN_GUI,'Style','text','String','Parallel computations','Units','normalized','Position',[0.048 0.125 0.90 0.021],'fontunits','normalized','fontsize',0.80,'HorizontalAlignment','left','fontweight','bold','backgroundcolor','w');
-DN_PAR_pop = uicontrol(tmfc_DN_GUI,'Style','popupmenu','String',set_PAR,'Units','normalized','Position',[0.048 0.045 0.90 0.073],'fontunits','normalized','fontsize',0.208);
+% Computational settings
+memory_values = 2.^(28:36);
+memory_labels = {'256 MiB','512 MiB','1 GiB','2 GiB','4 GiB','8 GiB','16 GiB','32 GiB','64 GiB'};
+if isempty(options.nWorkers), options.nWorkers = 4; end
+if isempty(options.maxmem), options.maxmem = 2^32; end
+validateattributes(options.maxmem,{'numeric'},{'real','finite','scalar','positive'});
+memory_idx = find(memory_values == options.maxmem,1);
+if isempty(memory_idx)
+    memory_values(end+1) = options.maxmem;
+    memory_labels{end+1} = sprintf('%.6g GiB',options.maxmem/2^30);
+    memory_idx = numel(memory_values);
+end
+DN_PAR_txt = uicontrol(tmfc_DN_GUI,'Style','text','String','Parallel computations','Units','normalized','Position',[0.048 0.125 0.40 0.021],'fontunits','normalized','fontsize',0.80,'HorizontalAlignment','left','fontweight','bold','backgroundcolor','w');
+DN_PAR_W_txt = uicontrol(tmfc_DN_GUI,'Style','text','String','Workers','Units','normalized','Position',[0.46 0.125 0.18 0.021],'fontunits','normalized','fontsize',0.80,'HorizontalAlignment','left','fontweight','bold','backgroundcolor','w');
+DN_PAR_M_txt = uicontrol(tmfc_DN_GUI,'Style','text','String','Memory budget','Units','normalized','Position',[0.66 0.125 0.29 0.021],'fontunits','normalized','fontsize',0.80,'HorizontalAlignment','left','fontweight','bold','backgroundcolor','w');
+DN_PAR_pop = uicontrol(tmfc_DN_GUI,'Style','popupmenu','String',set_PAR,'Units','normalized','Position',[0.048 0.045 0.38 0.073],'fontunits','normalized','fontsize',0.208,'callback',@PAR_value);
+DN_PAR_W_E = uicontrol(tmfc_DN_GUI,'Style','edit','String',num2str(options.nWorkers),'Units','normalized','HorizontalAlignment','center','Position',[0.46 0.0895 0.16 0.029],'fontunits','normalized','fontsize',0.55);
+DN_PAR_M_pop = uicontrol(tmfc_DN_GUI,'Style','popupmenu','String',memory_labels,'Value',memory_idx,'Units','normalized','Position',[0.66 0.045 0.288 0.073],'fontunits','normalized','fontsize',0.208,'TooltipString','Memory budget per worker in parallel mode; not a hard RAM limit.');
 
 % OK and Help Buttons 
 DN_OK = uicontrol(tmfc_DN_GUI,'Style','pushbutton','String','OK','Units','normalized','Position',[0.16 0.02 0.240 0.04],'FontUnits','normalized','fontsize',0.38,'callback',@export_options);
@@ -171,6 +188,17 @@ if restore_saved
     end
     if acc_idx == 3
         set(DN_ACC_PO_pop, 'Enable', 'off');
+    end
+end
+
+PAR_value([],[]);
+
+% Enable worker settings only in parallel mode
+function PAR_value(~,~)
+    if get(DN_PAR_pop,'Value') == 2
+        set([DN_PAR_W_txt DN_PAR_W_E],'Enable','on');
+    else
+        set([DN_PAR_W_txt DN_PAR_W_E],'Enable','off');
     end
 end
 
@@ -233,7 +261,17 @@ end
 
 % Export options
 function export_options(~,~)
-    
+
+    % Validate the requested number of workers
+    nWorkers = str2double(strtrim(get(DN_PAR_W_E,'String')));
+    if ~isreal(nWorkers) || ~isfinite(nWorkers) || nWorkers < 1 || nWorkers ~= fix(nWorkers)
+        warndlg('Number of workers: Enter a positive integer.','Invalid value','modal');
+        return;
+    end
+
+    % Read the selected memory budget in bytes
+    val = memory_values(get(DN_PAR_M_pop,'Value'));
+
     % Head motion parameters (HMP)
     HMP_select{1} = get(DN_HMP_pop,'String');
     HMP_select{2} = get(DN_HMP_pop,'Value');    
@@ -361,10 +399,13 @@ function export_options(~,~)
     PAR_select{2}  = get(DN_PAR_pop, 'Value');
     if strcmp(PAR_select{1}{PAR_select{2}},'None')
         options.parallel = 0;
-    elseif strcmp(PAR_select{1}{PAR_select{2}},'Enable parallel computations')
+    elseif strcmp(PAR_select{1}{PAR_select{2}},'Enabled')
         options.parallel = 1;
     end
     
+    options.nWorkers = nWorkers;
+    options.maxmem = val;
+
     disp('Denoising options selected.');
     uiresume(tmfc_DN_GUI);
 end
@@ -389,6 +430,7 @@ function idx = option_index(value, choices, field_name)
     error('Unsupported saved value for options.%s.', field_name);
 end
 
+set(tmfc_DN_GUI,'Visible','on');
 uiwait(tmfc_DN_GUI);
 delete(tmfc_DN_GUI);
 end

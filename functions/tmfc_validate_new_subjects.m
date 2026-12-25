@@ -1,10 +1,10 @@
-function [SPM_paths_valid,subject_paths_valid,add_type] = tmfc_validate_new_subjects(tmfc,SPM_paths,subject_paths)
+function [SPM_paths_valid,subject_paths_valid,add_type,metadata] = tmfc_validate_new_subjects(tmfc,SPM_paths,subject_paths)
 
 % ========= Task-Modulated Functional Connectivity (TMFC) toolbox =========
 %
 % Validates new subjects against an existing TMFC project.
 %
-% FORMAT [SPM_paths_valid,subject_paths_valid,add_type] = ...
+% FORMAT [SPM_paths_valid,subject_paths_valid,add_type,metadata] = ...
 %        tmfc_validate_new_subjects(tmfc,SPM_paths,subject_paths)
 %
 %   Inputs:
@@ -18,6 +18,8 @@ function [SPM_paths_valid,subject_paths_valid,add_type] = tmfc_validate_new_subj
 %   add_type              - Subject addition type:
 %                           1 - compatible with current session mode
 %                           2 - requires strict -> repeated conversion
+%   metadata              - Subject metadata (nScan, nVox, nSess, nTrials)
+%                           One structure per accepted subject, in the order of SPM_paths_valid
 %
 % =========================================================================
 % Copyright (C) 2026 Ruslan Masharipov
@@ -27,6 +29,7 @@ function [SPM_paths_valid,subject_paths_valid,add_type] = tmfc_validate_new_subj
 SPM_paths_valid = {};
 subject_paths_valid = {};
 add_type = [];
+metadata = struct('nScan',{},'nVox',{},'nSess',{},'nTrials',{});
 
 % Existing project reference
 SPM_ref = load(tmfc.subjects(1).path).SPM;
@@ -279,11 +282,6 @@ for iSub = 1:length(SPM_paths)
                         condition_labels{end+1} = 'LSS';
                     end
 
-                    if isfield(tmfc,'LSS_after_FIR') && isfield(tmfc.LSS_after_FIR,'conditions') && ~isempty(tmfc.LSS_after_FIR.conditions)
-                        condition_sets{end+1} = tmfc.LSS_after_FIR.conditions;
-                        condition_labels{end+1} = 'LSS after FIR';
-                    end
-
                     if isfield(tmfc,'ROI_set')
                         for iSet = 1:length(tmfc.ROI_set)
                             ROI_set = tmfc.ROI_set(iSet);
@@ -381,6 +379,32 @@ for iSub = 1:length(SPM_paths)
     SPM_paths_valid{k,1} = SPM_path;
     subject_paths_valid{k,1} = subject_path;
     add_type(k,1) = this_add_type;
+
+    % Store metadata for accepted subjects using the loaded SPM structure
+    if nargout > 3
+        meta = struct('nScan',[],'nVox',[],'nSess',[],'nTrials',[]);
+        try
+            meta.nScan = SPM.nscan(:)';
+            meta.nSess = numel(SPM.Sess);
+            if isfield(SPM,'xVol')
+                if isfield(SPM.xVol,'S') && isnumeric(SPM.xVol.S) && isreal(SPM.xVol.S) && ...
+                        isscalar(SPM.xVol.S) && isfinite(SPM.xVol.S) && ...
+                        SPM.xVol.S > 0 && SPM.xVol.S == fix(SPM.xVol.S)
+                    meta.nVox = SPM.xVol.S;
+                elseif isfield(SPM.xVol,'XYZ')
+                    meta.nVox = size(SPM.xVol.XYZ,2);
+                end
+            end
+            counts = cell(1,meta.nSess);
+            for iSess = 1:meta.nSess
+                counts{iSess} = arrayfun(@(u) numel(u.ons),SPM.Sess(iSess).U);
+            end
+            meta.nTrials = counts;
+        catch
+            % Missing metadata do not invalidate the subject.
+        end
+        metadata(k,1) = meta;
+    end
 
     if strcmp(subject_naming,'original')
         existing_names{end+1} = subject_name;

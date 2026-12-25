@@ -1,44 +1,83 @@
-function out = tmfc_create_spheres(job)
+function [out,cache] = tmfc_create_spheres(job,cache,prepare_only)
 
 % This is a modification of the original 'spm_run_voi' function.
 % Only the code for creating fixed and moving spheres has been retained.
 %
-% SPM job execution function
-% takes a harvested job data structure and call SPM functions to perform
-% computations on the data.
 % Input:
-% job    - harvested job data structure (see matlabbatch help)
+% job          - harvested job data structure (see matlabbatch help)
+% cache        - optional subject-specific geometry and SPM results
+% prepare_only - prepare cache without writing an ROI image (default: 0)
 % Output:
-% out    - computation results, usually a struct variable.
+% out          - computation results (image path, raw size and sphere centres)
+% cache        - reusable data for other ROIs of the same subject
 %__________________________________________________________________________
 % Copyright (C) 2008-2017 Wellcome Trust Centre for Neuroimaging
 % Guillaume Flandin
 % $Id: spm_run_voi.m 7210 2017-11-10 16:33:17Z guillaume $
+%
+%
+% TMFC modifications:
+% Copyright (C) 2026 Ruslan Masharipov
+% License: GPL-3.0-or-later
+% Contact: masharipov@ihb.spb.ru
 
-
-%-Load SPM.mat
+%-Prepare subject-specific data
 %--------------------------------------------------------------------------
-swd     = spm_file(job.spmmat{1},'fpath');
-load(fullfile(swd,'SPM.mat'));
-SPM.swd = swd;
+if nargin < 2, cache = []; end
+if nargin < 3, prepare_only = false; end
 
+if isempty(cache) || ~isequal(cache.spmmat,job.spmmat)
+    swd = spm_file(job.spmmat{1},'fpath');
+    tmp = load(fullfile(swd,'SPM.mat'),'SPM');
+    cache = struct;
+    cache.spmmat = job.spmmat;
+    cache.SPM.xVol = struct('DIM',tmp.SPM.xVol.DIM,'M',tmp.SPM.xVol.M,'iM',tmp.SPM.xVol.iM);
+    clear tmp
+    SPM = cache.SPM;
+    [x,y,z] = ndgrid(1:SPM.xVol.DIM(1),1:SPM.xVol.DIM(2),1:SPM.xVol.DIM(3));
+    XYZ = [x(:),y(:),z(:)]'; clear x y z
+    cache.XYZmm = SPM.xVol.M(1:3,:) * [XYZ;ones(1,size(XYZ,2))];
+    cache.F = {};
+end
+
+SPM = cache.SPM;
+XYZmm = cache.XYZmm;
+
+% Reuse thresholded SPM results across ROIs
+F = cell(1,numel(job.roi));
+for i = 1:numel(job.roi)
+    if ~isfield(job.roi{i},'spm'), continue; end
+    settings = job.roi{i}.spm;
+    if isempty(settings.spmmat{1}), settings.spmmat = job.spmmat; end
+    idx = find(cellfun(@(f) isequal(f.settings,settings),cache.F),1);
+    if isempty(idx)
+        [SPM1,xSPM] = getSPM(settings);
+        voi1 = zeros(SPM1.xVol.DIM');
+        voi1(sub2ind(SPM1.xVol.DIM',xSPM.XYZ(1,:),xSPM.XYZ(2,:),xSPM.XYZ(3,:))) = 1;
+        XYZ = SPM1.xVol.iM(1:3,:)*[XYZmm;ones(1,size(XYZmm,2))];
+        mask = false(SPM.xVol.DIM');
+        mask(spm_sample_vol(voi1,XYZ(1,:),XYZ(2,:),XYZ(3,:),0) > 0) = true;
+        data = struct('settings',settings,'XYZmm',xSPM.XYZmm,'Z',xSPM.Z,'mask',mask);
+        cache.F{end+1} = data;
+        clear SPM1 xSPM voi1 XYZ mask data
+        idx = numel(cache.F);
+    end
+    F{i} = cache.F{idx};
+end
+
+out = [];
+if prepare_only, return; end
 
 %-Output directory
 %--------------------------------------------------------------------------
 [odir,job.name] = fileparts(job.name);
-% if isempty(odir), odir = swd; end
-
-%-Initialise VOI voxels coordinates
-%--------------------------------------------------------------------------
-[x,y,z] = ndgrid(1:SPM.xVol.DIM(1),1:SPM.xVol.DIM(2),1:SPM.xVol.DIM(3));
-XYZ     = [x(:),y(:),z(:)]'; clear x y z
-XYZmm   = SPM.xVol.M(1:3,:) * [XYZ;ones(1,size(XYZ,2))];
 
 %-Estimate VOIs
 %--------------------------------------------------------------------------
 voi     = cell(1,numel(job.roi));
+centres = nan(3,numel(job.roi));
 for i=1:numel(job.roi)
-    voi = roi_estim(XYZmm,i,job,SPM,voi);
+    [voi,centres(:,i)] = roi_estim(XYZmm,i,job,SPM,voi,F);
 end
 
 %-Evaluate resulting VOI
@@ -98,11 +137,14 @@ Vm = spm_write_vol(Vm,voi);
 % if isfield(SPM,'Sess'), sess = sprintf('_%i',xY(1).Sess); else sess = ''; end
 % out.voimat = cellstr(fullfile(odir,['VOI_' job.name sess '.mat']));
 out.voiimg = cellstr(Vm.fname);
+out.raw_size = nnz(voi > 0);
+out.centres = centres;
 % out.voieig = cellstr(Ve.fname);
 
 %==========================================================================
-function voi = roi_estim(xyz,n,job,SPM,voi)
+function [voi,centre] = roi_estim(xyz,n,job,SPM,voi,F)
 
+centre = nan(3,1);
 if ~isempty(voi{n}), return; end
 
 voi{n} = false(SPM.xVol.DIM');
@@ -113,27 +155,22 @@ switch char(fieldnames(job.roi{n}))
     
     case 'sphere'
     %----------------------------------------------------------------------
-        c              = get_centre(xyz,n,job,SPM,voi);
+        c              = get_centre(xyz,n,job,SPM,voi,F);
+        centre         = c;
         r              = job.roi{n}.sphere.radius;
         voi{n}(sum((xyz - c*Q).^2) <= r^2) = true;
     
     case 'box'
     %----------------------------------------------------------------------
-        c              = get_centre(xyz,n,job,SPM,voi);
+        c              = get_centre(xyz,n,job,SPM,voi,F);
+        centre         = c;
         d              = job.roi{n}.box.dim(:);
         voi{n}(all(abs(xyz - c*Q) <= d*Q/2)) = true;
     
     case 'spm'
     %----------------------------------------------------------------------
-        if isempty(job.roi{n}.spm.spmmat{1})
-            job.roi{n}.spm.spmmat = job.spmmat;
-        end
-        [SPM1,xSPM]    = getSPM(job.roi{n}.spm);
-        voi1           = zeros(SPM1.xVol.DIM');
-        voi1(sub2ind(SPM1.xVol.DIM',xSPM.XYZ(1,:),xSPM.XYZ(2,:),xSPM.XYZ(3,:))) = 1;
-        XYZ            = SPM1.xVol.iM(1:3,:)*[xyz; Q];
-        voi{n}(spm_sample_vol(voi1, XYZ(1,:), XYZ(2,:), XYZ(3,:),0) > 0) = true;
-    
+        voi{n} = F{n}.mask;
+
     case 'mask'
     %----------------------------------------------------------------------
         v              = spm_vol(job.roi{n}.mask.image{1});
@@ -186,10 +223,12 @@ if ~isempty(s.mask)
     xSPM.pm    = s.mask.thresh;
     xSPM.Ex    = s.mask.mtype;
 end
+cwd = pwd;
+cleanupObj = onCleanup(@() cd(cwd));
 [SPM,xSPM]     = spm_getSPM(xSPM);
 
 %==========================================================================
-function c = get_centre(xyz,n,job,SPM,voi)
+function c = get_centre(xyz,n,job,SPM,voi,F)
 t             = char(fieldnames(job.roi{n}));
 c             = job.roi{n}.(t).centre(:);
 mv            = char(fieldnames(job.roi{n}.(t).move));
@@ -199,25 +238,20 @@ m             = job.roi{n}.(t).move.(mv).spm;
 e             = job.roi{n}.(t).move.(mv).mask;
 k             = union(roi_expr(e), m);
 for i=1:numel(k)
-    voi       = roi_estim(xyz,k(i),job,SPM,voi);
+    voi       = roi_estim(xyz,k(i),job,SPM,voi,F);
 end
-try
-    if isempty(job.roi{m}.spm.spmmat{1})
-        job.roi{m}.spm.spmmat = job.spmmat;
-    end
-catch
+if ~isfield(job.roi{m},'spm')
     error('The SPM index does not correspond to a Thresholded SPM ROI.');
 end
-[mySPM, xSPM] = getSPM(job.roi{m}.spm);
-XYZmm         = xSPM.XYZmm;
+XYZmm         = F{m}.XYZmm;
 XYZ           = SPM.xVol.iM(1:3,:)*[XYZmm;ones(1,size(XYZmm,2))];
-Z             = xSPM.Z;
+Z             = F{m}.Z;
 if ~isempty(e)
     R         = spm_sample_vol(uint8(roi_eval(voi,e)), ...
                   XYZ(1,:), XYZ(2,:), XYZ(3,:),0) > 0;
     XYZ       = XYZ(:,R);
-    XYZmm     = xSPM.XYZmm(:,R);
-    Z         = xSPM.Z(R);
+    XYZmm     = F{m}.XYZmm(:,R);
+    Z         = Z(R);
 end
 [N, Z, M]     = spm_max(Z,XYZ);
 if isempty(Z)

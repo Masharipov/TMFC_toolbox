@@ -257,11 +257,6 @@ if isfield(tmfc,'ROI_set')
 
     nSub_remaining = length(tmfc.subjects);
 
-    % Reference space
-    SPM_ref = load(tmfc.subjects(1).path).SPM;
-    XYZ = SPM_ref.xVol.XYZ;
-    XYZmm = SPM_ref.xVol.M(1:3,:)*[XYZ; ones(1,size(XYZ,2))];
-
     for iSet = 1:length(tmfc.ROI_set)
 
         if ~isfield(tmfc.ROI_set(iSet),'ROIs')
@@ -326,14 +321,10 @@ if isfield(tmfc,'ROI_set')
                             break;
                         end
 
-                        binary_mask = spm_data_read(ROI_mask,'xyz',XYZ);
-                        coord = XYZmm(:,binary_mask ~= 0);
-
-                        if ~isempty(coord)
-                            sub_X(jSub) = mean(coord(1,:));
-                            sub_Y(jSub) = mean(coord(2,:));
-                            sub_Z(jSub) = mean(coord(3,:));
-                        end
+                        [~,coord] = tmfc_ROI_size_and_centre(ROI_mask);
+                        sub_X(jSub) = coord(1);
+                        sub_Y(jSub) = coord(2);
+                        sub_Z(jSub) = coord(3);
                     end
 
                     if can_recalculate
@@ -347,6 +338,25 @@ if isfield(tmfc,'ROI_set')
         tmfc.ROI_set(iSet) = ROI_set;
     end
 end
+end
+
+% =========================================================================
+% Calculate ROI size and centroid
+function [nVoxel,centre] = tmfc_ROI_size_and_centre(ROI_path)
+
+V = spm_vol(ROI_path);
+Y = spm_read_vols(V);
+idx = find(Y > 0);
+nVoxel = numel(idx);
+
+if nargout > 1
+    centre = nan(3,1);
+    if nVoxel > 0
+        [x,y,z] = ind2sub(V.dim,idx);
+        centre = V.mat(1:3,:)*[mean(x); mean(y); mean(z); 1];
+    end
+end
+
 end
 
 % =========================================================================

@@ -11,7 +11,7 @@ function tmfc_progress(cmd, varargin)
 % For parfor: pair with a DataQueue and call tmfc_progress('tick') in afterEach.
 %
 % =========================================================================
-% Copyright (C) 2025 Ruslan Masharipov
+% Copyright (C) 2026 Ruslan Masharipov
 % License: GPL-3.0-or-later
 % Contact: masharipov@ihb.spb.ru
 
@@ -56,6 +56,7 @@ end
 
 function s = tmfc_sec2hms(sec)
 if ~isfinite(sec) || sec < 0, sec = 0; end
+sec = round(sec);
 h = floor(sec/3600); sec = sec - 3600*h;
 m = floor(sec/60);   sec = sec - 60*m;
 s = sprintf('%02d:%02d:%02.0f', h, m, sec);

@@ -1,4 +1,17 @@
-%% Seed-to-ROI group-level statistics for asymmetrical gPPI matrices
+%% Seed-to-ROI group-level statistics (gPPI and gPPI-FIR)
+%
+% The standard TMFC statistics module operates on symmetrical ROI-to-ROI
+% matrices. This example demonstrates an alternative approach using
+% asymmetrical matrices when a specific ROI is selected a priori as a seed.
+%
+% Group-level inference is restricted to connections between the selected
+% seed and target ROIs, preserving the seed-target asymmetry of PPI estimates.
+% Multiple comparison correction is applied only across the selected
+% seed-to-ROI connections.
+%
+% This approach is particularly useful for testing seed-specific hypotheses
+% rather than investigating connectivity changes across the entire network.
+% Note that PPI asymmetry does not imply causal directionality.
 
 clear; clc;
 
@@ -6,7 +19,7 @@ clear; clc;
 % USER SETTINGS
 % -------------------------------------------------------------------------
 
-seed_ROI = 1;          % ROI number used as seed (e.g., STN)
+seed_ROI = 1;          % ROI number used as seed 
 target_ROIs = [];      % Target ROI numbers. [] = all ROIs except the seed
 
 % Optional ROI names in the same order as in the TMFC ROI set.
@@ -33,8 +46,12 @@ correction = 'FDR';    % 'uncorr', 'FDR', or 'Bonf'
 
 % Select subject-level contrast matrices from:
 % ...\gPPI\ROI_to_ROI\asymmetrical\
+% or
+% ...\gPPI_FIR\ROI_to_ROI\asymmetrical\
+%
+% Select the same contrast from the same ROI set and method for all subjects.
 matrix_files = spm_select(inf,'mat', ...
-    'Select subject asymmetrical gPPI ROI-to-ROI contrast matrices');
+    'Select subject asymmetrical gPPI or gPPI-FIR ROI-to-ROI contrast matrices');
 
 if isempty(matrix_files)
     error('No matrices selected.');
@@ -52,7 +69,7 @@ for iSub = 1:nSub
 
     if ~isfield(S,'ppi_matrix')
         error(['Selected file does not contain ppi_matrix. ' ...
-               'Select gPPI matrices from the asymmetrical folder.']);
+               'Select gPPI or gPPI-FIR matrices from the asymmetrical folder.']);
     end
 
     ppi_matrix = S.ppi_matrix;
@@ -89,7 +106,7 @@ for iSub = 1:nSub
         error('Subject %d: matrix size differs from the first subject.',iSub);
     end
 
-    % In TMFC asymmetrical gPPI matrices:
+    % In TMFC asymmetrical gPPI and gPPI-FIR matrices:
     %   rows    = target ROIs
     %   columns = seed ROIs
     %
@@ -142,7 +159,7 @@ fprintf('Number of tested seed-to-ROI connections: %d\n',length(target_ROIs));
 fprintf('Correction: %s, alpha = %.4f\n\n',correction,alpha);
 
 fprintf('%-8s %-25s %-12s %-12s %-12s %-6s\n', ...
-    'ROI No','Target ROI','Estimate','t','p','Sig');
+    'ROI No','Target ROI','Estimate','t','p_uncorr','Sig');
 
 for iROI = 1:length(target_ROIs)
 
@@ -165,9 +182,9 @@ end
 % For a two-sided test following the standard TMFC example logic, run both
 % directions separately using alpha/2.
 %
-% NBS and TFNBS are not applicable here because inference is restricted
-% to a predefined set of seed-to-ROI connections rather than a complete
-% ROI-to-ROI network.
+% This example uses edge-wise statistical inference with multiple
+% comparison correction across the selected seed-to-ROI connections.
+% Network-based inference (NBS and TFNBS) is not implemented here.
 
 
 %% ========================[ Local functions ]==============================
@@ -203,20 +220,23 @@ Y = double(data);
 c = double(contrast);
 
 rankX = rank(X);
+if rankX < size(X,2)
+    error('Design matrix must have full column rank.');
+end
 df = nObs - rankX;
 
 if df <= 0
     error('Degrees of freedom must be positive. Check design matrix rank.');
 end
 
-XtX_inv = pinv(X' * X);
-cvar = c' * XtX_inv * c;
+X_pinv = pinv(X);
+cvar = sum((c' * X_pinv).^2);
 
 if ~isfinite(cvar) || cvar <= 0
     error('Invalid contrast variance. Check design matrix and contrast.');
 end
 
-beta = X \ Y;
+beta = X_pinv * Y;
 conval = c' * beta;
 resid = Y - X * beta;
 mse = sum(resid.^2,1) ./ df;
@@ -224,13 +244,11 @@ se = sqrt(mse .* cvar);
 
 tval = conval ./ se;
 
-% Handle zero-variance connections
-zv = (se == 0);
-tval(zv & conval == 0) = 0;
-tval(zv & conval ~= 0) = sign(conval(zv & conval ~= 0)) .* Inf;
+% Exclude connections with zero residual variance from inference
+tval(se == 0) = 0;
 
 % Right-tailed p-values
-pval = 1 - tmfc_tcdf(tval,df);
+pval = tmfc_tcdf(-tval,df);
 
 switch correction
     case 'uncorr'

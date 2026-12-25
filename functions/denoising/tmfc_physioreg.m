@@ -16,33 +16,47 @@ function tmfc_physioreg(SPM_paths,subject_paths,func_paths,masks,options)
 %     quadratic terms (Parkes et al., 2017).
 %
 % =========================================================================
-% Copyright (C) 2025 Ruslan Masharipov
+% Copyright (C) 2026 Ruslan Masharipov
 % License: GPL-3.0-or-later
 % Contact: masharipov@ihb.spb.ru
 
+% Check headless mode
+%--------------------------------------------------------------------------
+if ~isfield(options,'headless') || isempty(options.headless)
+    options.headless = false;
+end
+validateattributes(options.headless,{'numeric','logical'},{'real','finite','scalar'});
+if ~ismember(options.headless,[0 1])
+    error('headless must be 0 or 1.');
+end
+showGUI = ~options.headless && usejava('desktop');
 
 % Extract signals from unsmoothed functional images
 %--------------------------------------------------------------------------
 if (options.aCompCor(1) >= 1 || options.aCompCor(2) >= 1) && options.aCompCor_ort == 0
     aCompCor_fname = ['[aCompCor_' num2str(options.aCompCor(1)) 'WM_' num2str(options.aCompCor(2)) 'CSF]'];
 elseif (options.aCompCor(1) >= 1 || options.aCompCor(2) >= 1) && options.aCompCor_ort == 1
-    aCompCor_fname = ['[aCompCor_' num2str(options.aCompCor(1)) 'WM_' num2str(options.aCompCor(2)) 'CSF_Ort]'];
+    aCompCor_fname = ['[aCompCor_' num2str(options.aCompCor(1)) 'WM_' num2str(options.aCompCor(2)) 'CSF_Ort_' upper(options.motion) ']'];
 elseif options.aCompCor(1) == 0.5 && options.aCompCor_ort == 0
     aCompCor_fname = '[aCompCor50]';
 elseif options.aCompCor(1) == 0.5 && options.aCompCor_ort == 1
-    aCompCor_fname = ['[aCompCor50_Ort]'];
+    aCompCor_fname = ['[aCompCor50_Ort_' upper(options.motion) ']'];
 end
 
-w = waitbar(0,'Please wait...','Name','Calculating physiological regressors');
+if showGUI
+    w = waitbar(0,'Please wait...','Name','Calculating physiological regressors');
+end
 for iSub = 1:length(SPM_paths)
     doGSR = false; doPhys = false; doFixedaCompCor = false; do50aCompCor = false;
     doGSR = ~strcmpi(options.GSR,'none') && ~exist(fullfile(masks.glm_paths{iSub},[options.GSR '.mat']),'file');
     doPhys = ~strcmpi(options.WM_CSF,'none') && ~exist(fullfile(masks.glm_paths{iSub},[options.WM_CSF '.mat']),'file');
-    doFixedaCompCor = (options.aCompCor(1) > 1 || options.aCompCor(2) > 1) && ~exist(fullfile(masks.glm_paths{iSub},[aCompCor_fname '.mat']),'file');
+    doFixedaCompCor = (options.aCompCor(1) >= 1 || options.aCompCor(2) >= 1) && ~exist(fullfile(masks.glm_paths{iSub},[aCompCor_fname '.mat']),'file');
     do50aCompCor = options.aCompCor(1) == 0.5 && ~exist(fullfile(masks.glm_paths{iSub},[aCompCor_fname '.mat']),'file');
 
     if ~(doGSR || doPhys || doFixedaCompCor || do50aCompCor)
-        try, waitbar(iSub/length(SPM_paths),w,['Subject No. ' num2str(iSub)]); end % Update waitbar
+        if showGUI
+            try, waitbar(iSub/length(SPM_paths),w,['Subject No. ' num2str(iSub)]); end
+        end
         continue;
     end
 
@@ -77,6 +91,11 @@ for iSub = 1:length(SPM_paths)
     % Extract signals
     %----------------------------------------------------------------------
     SPM = load(SPM_paths{iSub}).SPM;
+    % Identify concatenated run boundaries
+    run_start = [];
+    if numel(SPM.Sess) == 1 && numel(SPM.nscan) > 1
+        run_start = cumsum(SPM.nscan(1:end-1))+1;
+    end
     for jSess = 1:length(SPM.Sess)
         nScan = numel(SPM.Sess(jSess).row);
         % Preallocation
@@ -111,6 +130,7 @@ for iSub = 1:length(SPM_paths)
         if doGSR
             WB_mean = spm_detrend(mean(WB_data))';
             WB_mean_diff = [0; diff(WB_mean)];
+            WB_mean_diff(run_start) = 0;
             GSR(jSess).Sess = WB_mean;
             GSR2(jSess).Sess = [WB_mean WB_mean_diff];
             GSR4(jSess).Sess = [WB_mean WB_mean_diff WB_mean.^2 WB_mean_diff.^2];
@@ -121,6 +141,7 @@ for iSub = 1:length(SPM_paths)
         if doPhys
             Phys = [spm_detrend(mean(WM_data))' spm_detrend(mean(CSF_data))'];
             Phys_diff = [0 0; diff(Phys)];
+            Phys_diff(run_start,:) = 0;
             Phys2(jSess).Sess = Phys;
             Phys4(jSess).Sess = [Phys Phys_diff];
             Phys8(jSess).Sess = [Phys Phys_diff Phys.^2 Phys_diff.^2];
@@ -140,7 +161,18 @@ for iSub = 1:length(SPM_paths)
                 else
                     HMP = SPM.Sess(jSess).C.C(:,[options.translation_idx options.rotation_idx]);
                 end
-                HMP = [spm_detrend(HMP) ones(size(HMP,1),1)];
+                % Center head motion regressors
+                HMP = spm_detrend(HMP);
+                % L2-normalize head motion regressors
+                for k = 1:size(HMP,2)
+                    scale = norm(HMP(:,k));
+                    if isfinite(scale) && scale > 0
+                        HMP(:,k) = HMP(:,k) / scale;
+                    end
+                end
+                % Add session constant
+                HMP = [HMP ones(size(HMP,1),1)];
+                % Extract session-specific or full whitening matrix
                 if size(SPM.nscan,2) == size(SPM.Sess,2)
                     W = SPM.xX.W(SPM.xX.K(jSess).row,SPM.xX.K(jSess).row);
                 else % concatenated GLM
@@ -277,8 +309,12 @@ for iSub = 1:length(SPM_paths)
         save(fullfile(masks.glm_paths{iSub},[aCompCor_fname '.mat']),'aCompCor50');
     end
     clear HMP12 HMP24 GSR GSR2 GSR4 Phys2 Phys4 Phys8 aCompCor aCompCor50 
-    try, waitbar(iSub/length(SPM_paths),w,['Subject No. ' num2str(iSub)]); end % Update waitbar
+    if showGUI
+        try, waitbar(iSub/length(SPM_paths),w,['Subject No. ' num2str(iSub)]); end
+    end
 end
-try, if exist('w','var') && ishghandle(w), close(w); end, end
+if showGUI
+    try, if exist('w','var') && ishghandle(w), close(w); end, end
+end
 
 end

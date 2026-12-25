@@ -1,9 +1,11 @@
-function tmfc = tmfc_append_subjects(tmfc,SPM_paths,subject_paths,add_type)
+function tmfc = tmfc_append_subjects(tmfc,SPM_paths,subject_paths,add_type,metadata,GUI)
 
 % ========= Task-Modulated Functional Connectivity (TMFC) toolbox =========
 %
 % FORMAT tmfc = tmfc_append_subjects(tmfc,SPM_paths,subject_paths)
 % FORMAT tmfc = tmfc_append_subjects(tmfc,SPM_paths,subject_paths,add_type)
+% FORMAT tmfc = tmfc_append_subjects(tmfc,SPM_paths,subject_paths,add_type,metadata)
+% FORMAT tmfc = tmfc_append_subjects(tmfc,SPM_paths,subject_paths,add_type,metadata,GUI)
 %
 %   Inputs:
 %   tmfc            - TMFC project structure
@@ -12,6 +14,10 @@ function tmfc = tmfc_append_subjects(tmfc,SPM_paths,subject_paths,add_type)
 %   add_type        - Subject addition type:
 %                     1 - compatible with current session mode
 %                     2 - requires strict -> repeated conversion
+%   metadata        - Optional subject metadata (nScan, nVox, nSess, nTrials)
+%                     One structure per new subject, in the order of SPM_paths
+%   GUI             - 0: command-line mode (default)
+%                     1: GUI mode (spatial grids are checked in TMFC.m)
 %
 %   Output:
 %   tmfc            - Updated TMFC project structure
@@ -39,6 +45,35 @@ end
 
 if length(SPM_paths) ~= length(subject_paths)
     error('SPM_paths and subject_paths must contain the same number of subjects.');
+end
+
+if nargin < 5 || isempty(metadata)
+    metadata = [];
+elseif ~isstruct(metadata) || numel(metadata) ~= numel(SPM_paths) || ...
+        ~all(isfield(metadata,{'nScan','nVox','nSess','nTrials'}))
+    error('metadata must contain one subject metadata structure for each new subject.');
+end
+
+if nargin < 6 || isempty(GUI)
+    GUI = 0;
+end
+
+% Check spatial grids and native space in command-line mode
+if ~GUI
+    [same_geometry,native_space] = ...
+        tmfc_check_subject_geometry([{tmfc.subjects.path} SPM_paths(:)']);
+    if ~same_geometry || native_space
+        if native_space
+            msg = 'Individual (native) space detected. ';
+        else
+            msg = 'Subjects have different spatial grids. ';
+        end
+        warning([msg ...
+            'If the data are in individual (native) space, ' ...
+            'use subject-specific binary ROIs and ROI-to-ROI analyses. ' ...
+            'Group-level seed-to-voxel analyses require a common ' ...
+            'anatomical space and spatial grid.']);
+    end
 end
 
 nSub_old = length(tmfc.subjects);
@@ -219,18 +254,6 @@ if any(add_type == 2)
     end
 
     % ---------------------------------------------------------------------
-    % Convert LSS-after-FIR conditions
-    if isfield(tmfc,'LSS_after_FIR') && isfield(tmfc.LSS_after_FIR,'conditions') && ~isempty(tmfc.LSS_after_FIR.conditions)
-        tmfc.LSS_after_FIR.conditions([tmfc.LSS_after_FIR.conditions.sess] ~= 1) = [];
-        if isfield(tmfc.LSS_after_FIR.conditions,'list_name')
-            for iCond = 1:length(tmfc.LSS_after_FIR.conditions)
-                tmfc.LSS_after_FIR.conditions(iCond).list_name = strrep(tmfc.LSS_after_FIR.conditions(iCond).list_name,'(Run1,','(All runs,');
-                tmfc.LSS_after_FIR.conditions(iCond).list_name = strrep(tmfc.LSS_after_FIR.conditions(iCond).list_name,'(Sess1,','(All runs,');
-            end
-        end
-    end
-
-    % ---------------------------------------------------------------------
     % Convert ROI-set condition definitions
     if isfield(tmfc,'ROI_set')      
         for iSet = 1:length(tmfc.ROI_set)
@@ -272,7 +295,6 @@ if any(add_type == 2)
                 for iSub = 1:min(nSub_old,length(tmfc.ROI_set(iSet).subjects))
                     tmfc.ROI_set(iSet).subjects(iSub).BGFC = 0;
                     tmfc.ROI_set(iSet).subjects(iSub).BSC = 0;
-                    tmfc.ROI_set(iSet).subjects(iSub).BSC_after_FIR = 0;
                     tmfc.ROI_set(iSet).subjects(iSub).gPPI = 0;
                     tmfc.ROI_set(iSet).subjects(iSub).gPPI_FIR = 0;
                 end
@@ -297,10 +319,6 @@ if any(add_type == 2)
                 if isfield(tmfc.ROI_set(iSet).contrasts,'BSC')
                     tmfc.ROI_set(iSet).contrasts = rmfield(tmfc.ROI_set(iSet).contrasts,'BSC');
                 end
-
-                if isfield(tmfc.ROI_set(iSet).contrasts,'BSC_after_FIR')
-                    tmfc.ROI_set(iSet).contrasts = rmfield(tmfc.ROI_set(iSet).contrasts,'BSC_after_FIR');
-                end
             else
                 tmfc.ROI_set(iSet).contrasts = struct;
             end
@@ -313,9 +331,6 @@ if any(add_type == 2)
 
             tmfc.ROI_set(iSet).contrasts.BSC.title = [];
             tmfc.ROI_set(iSet).contrasts.BSC.weights = [];
-
-            tmfc.ROI_set(iSet).contrasts.BSC_after_FIR.title = [];
-            tmfc.ROI_set(iSet).contrasts.BSC_after_FIR.weights = [];
         end
     end
 end
@@ -339,6 +354,40 @@ for iSub = 1:length(SPM_paths)
 
     % Subject path
     tmfc.subjects(iNew).path = SPM_paths{iSub};
+
+    % Subject metadata
+    if isempty(metadata)
+        % Backward compatibility: obtain metadata when not supplied
+        meta = struct('nScan',[],'nVox',[],'nSess',[],'nTrials',[]);
+        try
+            SPM = load(SPM_paths{iSub},'SPM').SPM;
+            meta.nScan = SPM.nscan(:)';
+            meta.nSess = numel(SPM.Sess);
+            if isfield(SPM,'xVol')
+                if isfield(SPM.xVol,'S') && isnumeric(SPM.xVol.S) && isreal(SPM.xVol.S) && ...
+                        isscalar(SPM.xVol.S) && isfinite(SPM.xVol.S) && ...
+                        SPM.xVol.S > 0 && SPM.xVol.S == fix(SPM.xVol.S)
+                    meta.nVox = SPM.xVol.S;
+                elseif isfield(SPM.xVol,'XYZ')
+                    meta.nVox = size(SPM.xVol.XYZ,2);
+                end
+            end
+            counts = cell(1,meta.nSess);
+            for iSess = 1:meta.nSess
+                counts{iSess} = arrayfun(@(u) numel(u.ons),SPM.Sess(iSess).U);
+            end
+            meta.nTrials = counts;
+        catch
+            % Missing metadata do not invalidate the subject
+        end
+        clear SPM
+    else
+        meta = metadata(iSub);
+    end
+    tmfc.subjects(iNew).nScan = meta.nScan;
+    tmfc.subjects(iNew).nVox = meta.nVox;
+    tmfc.subjects(iNew).nSess = meta.nSess;
+    tmfc.subjects(iNew).nTrials = meta.nTrials;
 
     % Subject name
     if strcmp(tmfc.subject_naming,'original')
@@ -373,16 +422,11 @@ for iSub = 1:length(SPM_paths)
         tmfc.subjects(iNew).LSS = [];
     end
 
-    if isfield(tmfc.subjects,'LSS_after_FIR')
-        tmfc.subjects(iNew).LSS_after_FIR = [];
-    end
-
     % Initialize progress for existing ROI sets
     if isfield(tmfc,'ROI_set')
         for iSet = 1:length(tmfc.ROI_set)
             tmfc.ROI_set(iSet).subjects(iNew).BGFC = 0;
             tmfc.ROI_set(iSet).subjects(iNew).BSC = 0;
-            tmfc.ROI_set(iSet).subjects(iNew).BSC_after_FIR = 0;
             tmfc.ROI_set(iSet).subjects(iNew).VOI = 0;
             tmfc.ROI_set(iSet).subjects(iNew).PPI = 0;
             tmfc.ROI_set(iSet).subjects(iNew).gPPI = 0;

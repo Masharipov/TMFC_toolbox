@@ -20,19 +20,31 @@ for iSub = 1:length(SPM_paths)
     GLM_subfolder = fileparts(SPM_paths{iSub});
     outdir = fullfile(GLM_subfolder,'TMFC_denoise');
     outname = sprintf('SpikeReg_[FDthr_%.2fmm].mat', options.spikeregFDthr);
-    if ~exist(fullfile(outdir,outname),'file')
-        FD = load(fullfile(outdir,'FD.mat')).FramewiseDisplacement.Sess;
-        for jSess = 1:length(FD)
-            SpikeIdx = find(FD(jSess).FD_ts > options.spikeregFDthr);
-            SpikeReg(jSess).Sess = zeros(length(FD(jSess).FD_ts),length(SpikeIdx));
-            for kScan = 1:length(SpikeIdx)
-                SpikeReg(jSess).Sess(SpikeIdx(kScan),kScan) = 1;
-            end
-            clear SpikeIdx
+    
+    % Recompute spike regressors using the current FD values
+    FD = load(fullfile(outdir,'FD.mat')).FramewiseDisplacement.Sess;
+    for jSess = 1:length(FD)
+        SpikeIdx = find(FD(jSess).FD_ts > options.spikeregFDthr);
+        SpikeReg(jSess).Sess = zeros(length(FD(jSess).FD_ts),length(SpikeIdx));
+        for kScan = 1:length(SpikeIdx)
+            SpikeReg(jSess).Sess(SpikeIdx(kScan),kScan) = 1;
         end
-        save(fullfile(outdir,outname),'SpikeReg');
-        clear FD SpikeReg 
+        clear SpikeIdx
     end
+    
+    % Update the file only if spike regressors have changed
+    outfile = fullfile(outdir,outname);
+    changed = true;
+    if exist(outfile,'file')
+        old = load(outfile,'SpikeReg');
+        if isfield(old,'SpikeReg')
+            changed = ~isequal(old.SpikeReg,SpikeReg);
+        end
+    end
+    if changed
+        save(outfile,'SpikeReg');
+    end
+    clear FD SpikeReg 
     clear GLM_subfolder 
 end
 end

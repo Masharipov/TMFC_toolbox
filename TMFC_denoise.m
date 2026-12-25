@@ -1,6 +1,6 @@
 function output_paths = TMFC_denoise(SPM_paths,subject_paths,options,anat_paths,func_paths,display_FD,estimate_GLMs,clear_all,seg_paths)
 
-% =[Task-Modulated Functional Connectivity (TMFC) Denoise Toolbox v1.5.1]=
+% =[Task-Modulated Functional Connectivity (TMFC) Denoise Toolbox v1.6.0]=
 % 
 % The TMFC denoise toolbox updates the selected general linear model with
 % the addition of noise regressors. It can be used prior to TMFC analysis 
@@ -10,7 +10,7 @@ function output_paths = TMFC_denoise(SPM_paths,subject_paths,options,anat_paths,
 % 
 % Extraction of BOLD signals from whole-brain, GM, WM, and CSF masks 
 % requires structural T1 images in native space and unsmoothed, realigned
-% functional images in MNI space. If the source SPM.mat files specify paths
+% functional images in MNI or native space. If the source SPM.mat files specify paths
 % to smoothed functional images, then unsmoothed functional images should
 % be stored in the same folders without the smoothing prefix. 
 %
@@ -127,6 +127,11 @@ function output_paths = TMFC_denoise(SPM_paths,subject_paths,options,anat_paths,
 %                       - '4GSR': add whole-brain signal, its temporal derivative, and 2 quadratic terms
 %
 % options.parallel      - 0 or 1: Sequential or parallel computation
+% options.nWorkers      - Requested maximum number of parallel workers (default: 4)
+% options.maxmem        - Memory budget in bytes for GLM estimation (default: 2^32).
+%                         Per worker in parallel mode; not a hard RAM limit.
+% options.headless      - 0 (default) or 1: Disable interactive GUI operations.
+%                         GUI operations are also disabled without MATLAB Desktop.
 %
 % options.GMmask.prob   - Probability threshold for the liberal GM mask (Default: 0.95)
 % options.WMmask.prob   - Probability threshold for the WM mask (Default: 0.99)
@@ -137,8 +142,10 @@ function output_paths = TMFC_denoise(SPM_paths,subject_paths,options,anat_paths,
 %
 % anat_paths{iSub}.fname  - Cell array containing paths to structural T1 images
 %
-% func_paths{iSub}.fname  - Cell array containing paths to realigned, normalized, and unsmoothed functional images
-% (NOTE: Structural images must be in the native space; functional images must be in MNI space)
+% func_paths{iSub}.fname  - Cell array containing paths to realigned and unsmoothed functional images
+% options.space - 'MNI' (default) or 'Native'. The original GLM and unsmoothed
+%                 images must use the same space. Native functional images must
+%                 be coregistered to the structural image before denoising.
 %
 % seg_paths             - Optional existing SPM segmentation output.
 %
@@ -147,20 +154,25 @@ function output_paths = TMFC_denoise(SPM_paths,subject_paths,options,anat_paths,
 %
 %                         If 'auto', the toolbox searches the folder of each
 %                         selected anatomical image for:
-%                         c1*.nii, c2*.nii, c3*.nii, y_*.nii, and m*.nii.
+%                         c1*.nii, c2*.nii, c3*.nii, y_*.nii,
+%                         iy_*.nii (native space), and m*.nii.
 %
 %                         If a structure array is provided, it should contain:
 %                         seg_paths(iSub).GM  - c1 image
 %                         seg_paths(iSub).WM  - c2 image
 %                         seg_paths(iSub).CSF - c3 image
 %                         seg_paths(iSub).def - y_ deformation field
+%                         seg_paths(iSub).invdef - optional iy_ field (native space)
 %                         seg_paths(iSub).m   - optional bias-corrected T1
 %
-%                         If c1/c2/c3/y_ are complete, segmentation is skipped
-%                         for that subject. If m is missing, the raw anatomical
-%                         image is used for the skull-stripped QC image.
+%                         Segmentation is skipped if c1/c2/c3 tissue maps
+%                         and the required deformation field are available:
+%                         - MNI space: y_ field.
+%                         - Native space: iy_ or y_ field.
+%                           If only y_ is available, iy_ is computed automatically.
 %
-% display_FD    - 1 or 0 : Display individual FD plots (Default: 1)
+% display_FD    - 1 or 0 : Display individual FD plots (Default: 1).
+%                          Automatically disabled in headless mode.
 % estimate_GLMs - 1 or 0 : Estimate GLMs with noise regressors (Default: 1)
 % clear_all     - 1 or 0 : Delete any existing files in 'TMFC_denoise'
 %                          subfolders before creating new files (Default: 0)  
@@ -201,12 +213,16 @@ end
 
 %-Check TMFC_denoise version
 %--------------------------------------------------------------------------
-localVer  = 'v1.5.1';
+localVer  = 'v1.6.0';
 try
-    r = webread(sprintf('https://api.github.com/repos/%s/%s/releases/latest', ...
-                        'IHB-IBR-department','TMFC_denoise'), ...
-                         weboptions('Timeout',5));
-    latestVer = r.tag_name;
+    url = 'https://github.com/IHB-IBR-department/TMFC_denoise/releases/latest';
+    req = matlab.net.http.RequestMessage('HEAD');
+    opts = matlab.net.http.HTTPOptions('MaxRedirects',0,...
+        'ConnectTimeout',5,'ResponseTimeout',5);
+    r = req.send(url,opts);
+    location = r.getFields('Location');
+    tag = regexp(char(location.Value),'/releases/tag/([^/?#]+)$','tokens','once');
+    latestVer = tag{1};
 catch
     latestVer = '';
 end
@@ -217,6 +233,20 @@ if isempty(latestVer)
         'https://github.com/IHB-IBR-department/TMFC_denoise/releases\n']);
 elseif ~strcmp(localVer,latestVer)
     fprintf('Update available: %s. Please visit: https://github.com/IHB-IBR-department/TMFC_denoise/releases\n',latestVer);
+end
+
+% Determine whether interactive GUI operations are available
+showGUI = usejava('desktop');
+
+if nargin >= 3 && isstruct(options) && isfield(options,'headless') && ~isempty(options.headless)
+    validateattributes(options.headless,{'numeric','logical'},{'real','finite','scalar'});
+    if ~ismember(options.headless,[0 1])
+        error('TMFC_denoise:Headless','headless must be 0 or 1.');
+    end
+    showGUI = showGUI && ~options.headless;
+end
+if ~showGUI && nargin < 3
+    error('TMFC_denoise:MissingInputs','SPM_paths, subject_paths and options must be specified in headless mode.');
 end
 
 output_paths = [];
@@ -234,10 +264,13 @@ if gui_project_mode
     func_paths = [];
     seg_paths = [];
 
-    start_mode = tmfc_choose_analysis_mode();
+    start_mode = tmfc_choose_analysis_mode('TMFC denoise','New analysis','Load saved analysis');
 
     switch start_mode
         case 'New analysis'
+            space = tmfc_choose_analysis_mode('Functional image space','MNI','Native');
+            if isempty(space), return; end
+            options = struct('space',space);
             % Select folder for automatic setup saves
             autosave_dir = uigetdir(pwd,'Select folder for TMFC_denoise autosaves');
             if isequal(autosave_dir,0), return; end
@@ -276,6 +309,9 @@ end
 
 % Select SPM.mat files
 if (nargin<1 && ~gui_project_mode) || isempty(SPM_paths)
+    if ~showGUI
+        error('SPM_paths must be specified in headless mode.');
+    end
     [SPM_paths,subject_paths] = tmfc_select_subjects_GUI(0);
 end
 if isempty(SPM_paths); warning('Select SPM.mat files.'); return, end
@@ -288,11 +324,11 @@ for iSub = 1:length(SPM_paths)
 end
 
 % Subject paths
-if nargin<2 || isempty(subject_paths)
-    if isempty(subject_paths)
-        subject_paths = cellstr(spm_select(inf,'dir', ...
-            'Select ALL subject folders (same order as SPMs)'));
+if ~exist('subject_paths','var') || isempty(subject_paths)
+    if ~showGUI
+        error('subject_paths must be specified in headless mode.');
     end
+    subject_paths = cellstr(spm_select(inf,'dir','Select ALL subject folders (same order as SPMs)'));
 end
 if numel(subject_paths) ~= numel(SPM_paths)
     error(['The number of selected subject folders (' num2str(numel(subject_paths)) ...
@@ -317,6 +353,10 @@ if gui_project_mode
 end
 
 % Define denoising options
+space = 'MNI';
+if exist('options','var') && isfield(options,'space')
+    space = options.space;
+end
 if gui_project_mode
     if loaded_setup && ~isempty(options)
         options = tmfc_denoise_options_GUI(options);
@@ -324,12 +364,22 @@ if gui_project_mode
         options = tmfc_denoise_options_GUI();
     end
 elseif nargin<3 || isempty(options)
+    if ~showGUI
+        error('Denoising options must be specified in headless mode.');
+    end
     options = tmfc_denoise_options_GUI();
 end
 if isempty(options)
     if gui_project_mode, return; end
     error('Denoising options not selected.');
 end
+if ~any(strcmpi(space,{'MNI','Native'}))
+    error('Functional image space must be MNI or Native.');
+end
+options.space = space;
+if ~isfield(options,'nWorkers') || isempty(options.nWorkers), options.nWorkers = 4; end
+if ~isfield(options,'maxmem') || isempty(options.maxmem), options.maxmem = 2^32; end
+options.headless = ~showGUI;
 if gui_project_mode
     tmfc_write_setup(autosave_path,SPM_paths,subject_paths,options, ...
         anat_paths,func_paths,seg_paths,'denoising_options',localVer);
@@ -353,6 +403,9 @@ if gui_project_mode && loaded_setup && need_masks && ~isempty(anat_paths)
 end
 if (nargin<4 && ~gui_project_mode) || isempty(anat_paths)
     if need_masks
+        if ~showGUI
+            error('anat_paths must be specified in headless mode.');
+        end
         anat_paths = tmfc_select_anat_GUI(subject_paths);
         if isempty(anat_paths); error('Select structural T1 files.'); end
     else
@@ -366,22 +419,25 @@ end
 
 % Optionally reuse existing SPM segmentation output
 if need_masks && ((nargin<9 && ~gui_project_mode) || isempty(seg_paths))
-    answer = questdlg(['Use existing SPM segmentation output if available?' sprintf('\n\n') ...
-                       'The toolbox will automatically search the anatomical image folder ' ...
-                       'for c1/c2/c3 tissue probability maps and the matching y_ deformation field. ' ...
-                       'Subjects with missing files will be segmented as usual.'], ...
-                       'TMFC denoise', ...
-                       'Segment T1 images','Use existing if available','Segment T1 images');
-
-    switch answer
-        case 'Use existing if available'
-            seg_paths = 'auto';
-        otherwise
-            seg_paths = [];
+    if ~showGUI
+        seg_paths = 'auto';
+    else
+        answer = questdlg(['Use existing SPM segmentation output if available?' sprintf('\n\n') ...
+                           'The toolbox will automatically search the anatomical image folder ' ...
+                           'for c1/c2/c3 tissue maps and the matching deformation field. ' ...
+                           'Subjects with missing files will be segmented as usual.'], ...
+                           'TMFC denoise', ...
+                           'Segment T1 images','Use existing if available','Use existing if available');
+        switch answer
+            case 'Use existing if available'
+                seg_paths = 'auto';
+            otherwise
+                seg_paths = [];
+        end
     end
-end
+end    
 
-% Select realigned and unsmoothed functional images in MNI space
+% Select realigned and unsmoothed functional images
 if gui_project_mode && loaded_setup && need_masks && ~isempty(func_paths)
     if ~tmfc_setup_func_valid(func_paths,numel(SPM_paths))
         warning('Saved functional paths are incomplete, missing or compressed. Please select them again.');
@@ -390,7 +446,10 @@ if gui_project_mode && loaded_setup && need_masks && ~isempty(func_paths)
 end
 if (nargin<5 && ~gui_project_mode) || isempty(func_paths)
     if need_masks
-        func_paths = tmfc_select_func_GUI(SPM_paths,subject_paths);
+        if ~showGUI
+            error('func_paths must be specified in headless mode.');
+        end
+        func_paths = tmfc_select_func_GUI(SPM_paths,subject_paths,options.space);
         if isempty(func_paths); error('Select unsmoothed functional files.'); end
     else
         func_paths = [];
@@ -403,20 +462,27 @@ end
 
 % Display individual FD plots
 if nargin<6 || isempty(display_FD), display_FD = 1; end
+if ~showGUI, display_FD = 0; end
 
 % Estimate GLMs with noise regressors 
 if nargin<7 || isempty(estimate_GLMs), estimate_GLMs = 1; end
 
 % Clear "TMFC_denoise" subfolders
 if nargin<8 || isempty(clear_all)
-    answer = questdlg('Delete previously created TMFC_denoise files?', ...
-    'TMFC denoise', ...
-    'Do not delete','Delete','Do not delete');
-    switch answer
-        case 'Do not delete'
-            clear_all = 0;
-        case 'Delete'
-            clear_all = 1;
+    if ~showGUI
+        clear_all = 0;
+    else
+        answer = questdlg('Delete previously created TMFC_denoise files?', ...
+        'TMFC denoise', ...
+        'Do not delete','Delete','Do not delete');
+        switch answer
+            case 'Do not delete'
+                clear_all = 0;
+            case 'Delete'
+                clear_all = 1;
+            otherwise
+                return;
+        end
     end
 end
 
@@ -483,8 +549,11 @@ if sum(options.aCompCor)~=0 || ~strcmpi(options.WM_CSF,'none') || ~strcmpi(optio
         end
     end
     if change_masks
+        if ~showGUI
+            error('Tissue mask parameters must be specified in headless mode.');
+        end
         [options.GMmask.prob, options.WMmask.prob, options.CSFmask.prob, ...
-         options.GMmask.dilate, options.WMmask.erode, options.CSFmask.erode] = tmfc_masks_GUI();
+            options.GMmask.dilate, options.WMmask.erode, options.CSFmask.erode] = tmfc_masks_GUI();
     end
     if gui_project_mode
         tmfc_write_setup(autosave_path,SPM_paths,subject_paths,options, ...
@@ -524,7 +593,9 @@ if options.DVARS == 1
     disp('Calculating DVARS...'); tic;
     if ~exist('masks','var'); masks = []; end
     [preDVARS,postDVARS] = tmfc_calculate_DVARS(FD,SPM_paths,options,masks,output_paths);
-    tmfc_plot_DVARS(preDVARS,postDVARS,FD,options,SPM_paths,subject_paths,anat_paths,func_paths,masks);
+    if showGUI
+        tmfc_plot_DVARS(preDVARS,postDVARS,FD,options,SPM_paths,subject_paths,anat_paths,func_paths,masks);
+    end
     hms = fix(mod((toc), [0, 3600, 60]) ./ [3600, 60, 1]);
     disp(['Done in ' num2str(hms(1),'%02.f') ':' num2str(hms(2),'%02.f') ':' num2str(hms(3),'%02.f') ' [hr:min:sec].']);
 end
@@ -533,8 +604,8 @@ if gui_project_mode
     tmfc_write_setup(autosave_path,SPM_paths,subject_paths,options, ...
         anat_paths,func_paths,seg_paths,'completed',localVer);
     save_answer = questdlg('Save the analysis setup?', ...
-        'TMFC denoise', 'Save a copy', 'Not now', 'Not now');
-    if strcmp(save_answer,'Save a copy')
+        'TMFC denoise', 'Save', 'Do not save', 'Save');
+    if strcmp(save_answer,'Save')
         [save_file, save_dir] = uiputfile('*.mat','Save TMFC_denoise analysis setup', ...
             fullfile(fileparts(autosave_path),'TMFC_denoise_project.mat'));
         if ~isequal(save_file,0)
@@ -630,30 +701,41 @@ for k = 1:nSub
 end
 end
 
-function mode = tmfc_choose_analysis_mode()
+function mode = tmfc_choose_analysis_mode(title_text,first,second)
 mode = '';
 
-h = dialog('Name','TMFC denoise', ...
+h = dialog('Name',title_text, ...
     'Position',[500 500 430 110], ...
     'Color','w', ...
     'Resize','off', ...
+    'Visible','off', ...
     'WindowStyle','modal', ...
     'CloseRequestFcn',@cancel_selection);
 
-movegui(h,'center');
+first_label = first;
+second_label = second;
+if strcmp(first,'MNI')
+    first_label = 'MNI space';
+    second_label = 'Native space';
+    set(h,'Position',get(h,'Position') + [0 0 0 25]);
+    uicontrol(h,'Style','text','String','Select the space of the functional images in the original GLM.', ...
+        'Position',[10 92 410 24],'FontSize',10,'BackgroundColor','w');
+end
 
 uicontrol(h,'Style','pushbutton', ...
-    'String','New analysis', ...
+    'String',first_label, ...
     'Position',[20 30 185 50], ...
     'FontSize',11, ...
-    'Callback',@(~,~)select_mode('New analysis'));
+    'Callback',@(~,~)select_mode(first));
 
 uicontrol(h,'Style','pushbutton', ...
-    'String','Load saved analysis', ...
+    'String',second_label, ...
     'Position',[225 30 185 50], ...
     'FontSize',11, ...
-    'Callback',@(~,~)select_mode('Load saved analysis'));
+    'Callback',@(~,~)select_mode(second));
 
+movegui(h,'center');
+set(h,'Visible','on');
 uiwait(h);
 
 if isgraphics(h)

@@ -1,8 +1,9 @@
-function [func_paths] = tmfc_select_func_GUI(SPM_paths,subject_paths)
+function [func_paths] = tmfc_select_func_GUI(SPM_paths,subject_paths,space)
 
 % =======[ Task-Modulated Functional Connectivity Denoise Toolbox ]========
 %
-% Opens a GUI to select unsmoothed, normalized, realigned functional images.
+% Opens a GUI to select realigned, unsmoothed functional images.
+% In native space, functional images must be coregistered to the structural image.
 % 
 % First, select the parent folder that contains the subject folders
 % with FUNC subfolders. This may differ from the parent folder
@@ -118,7 +119,7 @@ function [func_paths] = tmfc_select_func_GUI(SPM_paths,subject_paths)
 %    └─ sub-02/ ...
 %
 % =========================================================================
-% Copyright (C) 2025 Ruslan Masharipov
+% Copyright (C) 2026 Ruslan Masharipov
 % License: GPL-3.0-or-later
 % Contact: masharipov@ihb.spb.ru
 
@@ -157,6 +158,11 @@ SF_MW = figure('Name','Select unsmoothed functional images','NumberTitle','off',
     'MenuBar','none','ToolBar','none','Color','w','CloseRequestFcn',@SF_MW_exit);
 
 SF_S1_str = {'Functional images must be realigned, normalized and unsmoothed.'};
+file_filter = '^war*.nii';
+if nargin >= 3 && strcmpi(space,'Native')
+    SF_S1_str = {'Select realigned, unsmoothed native images coregistered to the subject''s T1.'};
+    file_filter = '^r*.nii';
+end
 uicontrol(SF_MW,'Style','text','String',SF_S1_str,'Units','normalized', ...
     'Position',[0.03 0.92 0.95 0.05],'FontUnits','normalized','FontSize',0.48, ...
     'HorizontalAlignment','left','BackgroundColor','w');
@@ -203,7 +209,7 @@ SF_MW_B1 = uicontrol(SF_MW,'Style','pushbutton','String','Apply text filter uniq
     'Callback',@apply_filter);
 
 % Edit: Text filter
-SF_MW_B1_E = uicontrol(SF_MW,'Style','edit','String','^war*.nii', ...
+SF_MW_B1_E = uicontrol(SF_MW,'Style','edit','String',file_filter, ...
     'Units','normalized','Position',[0.45 0.64 0.525 0.080], ...
     'FontUnits','normalized','FontSize',0.32,'BackgroundColor','w');
 

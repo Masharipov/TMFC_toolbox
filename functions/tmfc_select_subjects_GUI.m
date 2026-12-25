@@ -1,4 +1,4 @@
- function [SPM_paths, subject_paths, SPM_subfolder, session_mode] = tmfc_select_subjects_GUI(SPM_check)
+ function [SPM_paths, subject_paths, SPM_subfolder, session_mode, metadata] = tmfc_select_subjects_GUI(SPM_check)
 
 % ========= Task-Modulated Functional Connectivity (TMFC) toolbox =========
 %
@@ -10,7 +10,7 @@
 % (3) checks if output folders specified in SPM.mat files exist
 % (4) checks if functional files specified in SPM.mat files exist
 %
-% FORMAT [SPM_paths, subject_paths, SPM_subfolder, session_mode] = tmfc_select_subjects_GUI(SPM_check)
+% FORMAT [SPM_paths, subject_paths, SPM_subfolder, session_mode, metadata] = tmfc_select_subjects_GUI(SPM_check)
 %
 %   Inputs: 
 %   SPM_check         - 0 or 1 (don't check or check SPM.mat files)
@@ -22,6 +22,8 @@
 %   session_mode      - 'strict' or 'repeated'
 %                       'strict'   - same number of runs (SPM sessions) and matching conditions across subjects
 %                       'repeated' - different numbers of exchangeable runs with the same conditions in each run
+%   metadata          - Subject metadata (nScan, nVox, nSess, nTrials), returned only if SPM_check == 1
+%                       One structure per accepted subject, in the order of SPM_paths
 %
 % =========================================================================
 % Copyright (C) 2026 Ruslan Masharipov
@@ -32,10 +34,10 @@ if nargin == 0
 	SPM_check = 1;
 end
 
-spm_jobman('initcfg');
+spm_select('init');
                     
 % SS = select subjects, MW = main window 
-SS_MW = figure('Name', 'Select subjects', 'NumberTitle', 'off', 'Units', 'normalized', 'Position', [0.36 0.25 0.35 0.575],'MenuBar', 'none','ToolBar', 'none','color','w','CloseRequestFcn',@SS_MW_exit);
+SS_MW = figure('Name', 'Select subjects', 'NumberTitle', 'off', 'Units', 'normalized', 'Visible','off', 'Position', [0.325 0.2125 0.35 0.575],'MenuBar', 'none','ToolBar', 'none','color','w','CloseRequestFcn',@SS_MW_exit);
 SS_MW_S1 = uicontrol(SS_MW,'Style','text','String', 'Not Selected','ForegroundColor','red','Units', 'normalized', 'Position',[0.500 0.820 0.450 0.095],'backgroundcolor','w','FontUnits','normalized','FontSize',0.25);
 SS_MW_S2 = uicontrol(SS_MW,'Style','text','String', 'Not Selected','ForegroundColor','red','Units', 'normalized', 'Position',[0.500 0.720 0.450 0.095],'backgroundcolor','w','FontUnits','normalized','FontSize',0.25);
 SS_MW_LB1 = uicontrol(SS_MW, 'Style', 'listbox', 'String', '','Max', 100000,'Units', 'normalized', 'Position',[0.033 0.250 0.920 0.490],'FontUnits','points','FontSize',10,'Value', [],'callback', @SS_LB_select);
@@ -64,6 +66,8 @@ SPM_mat_path = {};            % Variable to store subfolder for SPM.mat file
 selected_sub = {};            % Variable to store the selected list of paths (as INDEX)
 add_new_subs = {};            % Variable used to add new subjects
 session_mode = 'strict';
+metadata = struct('nScan',{},'nVox',{},'nSess',{},'nTrials',{});
+collect_metadata = nargout > 4;
 
 %--------------------------------------------------------------------------
 % Select subjects from the list
@@ -391,7 +395,11 @@ function confirm_paths(~,~)
                         reset_paths();
                     else                        
                         % Stage 4 - Check functional files
-                        [file_func,subject_file_func] = check_file_func(file_dir,subject_file_dir);                
+                        if collect_metadata
+                            [file_func,subject_file_func,metadata] = check_file_func(file_dir,subject_file_dir);
+                        else
+                            [file_func,subject_file_func] = check_file_func(file_dir,subject_file_dir);
+                        end
                         if size(file_func,1) == 0
                             fprintf(2,'TMFC Subjects: (Stage 4 Check Failed) - Functional files specified in SPM.mat file are missing. Please select correct SPM.mat files or change paths in SPM.mat files.\n');
                             reset_paths();
@@ -431,6 +439,7 @@ function SS_MW_exit(~,~)
     uiresume(SS_MW);
 end
 
+set(SS_MW,'Visible','on');
 uiwait(SS_MW);
 delete(SS_MW)
 return;
@@ -816,11 +825,12 @@ function [file_dir,subject_file_dir] = check_file_dir(file_correct,subject_file_
 end
             
 %% Check functional files specified in SPM.mat files 
-function [file_func,subject_file_func] = check_file_func(file_dir,subject_file_dir) 
+function [file_func,subject_file_func,metadata] = check_file_func(file_dir,subject_file_dir) 
 
     file_func = {};
     file_no_func = {};
     subject_file_func = {};
+    metadata = struct('nScan',{},'nVox',{},'nSess',{},'nTrials',{});
 
     w = waitbar(0,'Check functional files','Name','Check SPM.mat files');
 
@@ -835,6 +845,32 @@ function [file_func,subject_file_func] = check_file_func(file_dir,subject_file_d
         if nnz(funct_check) == length(SPM.xY.VY)
             file_func{iSub,1} = file_dir{iSub};
             subject_file_func{iSub,1} = subject_file_dir{iSub};
+
+            % Store metadata for accepted subjects using the loaded SPM structure
+            if nargout > 2
+                meta = struct('nScan',[],'nVox',[],'nSess',[],'nTrials',[]);
+                try
+                    meta.nScan = SPM.nscan(:)';
+                    meta.nSess = numel(SPM.Sess);
+                    if isfield(SPM,'xVol')
+                        if isfield(SPM.xVol,'S') && isnumeric(SPM.xVol.S) && isreal(SPM.xVol.S) && ...
+                                isscalar(SPM.xVol.S) && isfinite(SPM.xVol.S) && ...
+                                SPM.xVol.S > 0 && SPM.xVol.S == fix(SPM.xVol.S)
+                            meta.nVox = SPM.xVol.S;
+                        elseif isfield(SPM.xVol,'XYZ')
+                            meta.nVox = size(SPM.xVol.XYZ,2);
+                        end
+                    end
+                    counts = cell(1,meta.nSess);
+                    for iSess = 1:meta.nSess
+                        counts{iSess} = arrayfun(@(u) numel(u.ons),SPM.Sess(iSess).U);
+                    end
+                    meta.nTrials = counts;
+                catch
+                    % Missing metadata do not invalidate the subject.
+                end
+                metadata(end+1,1) = meta;
+            end
         else
             file_no_func{iSub,1} = file_dir{iSub};
         end

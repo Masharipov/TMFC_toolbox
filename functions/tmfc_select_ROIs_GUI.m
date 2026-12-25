@@ -98,6 +98,22 @@ if any(strcmpi(ROI_set_name,existing_set_names))
     return;
 end
 
+% Check if the ROI set folder already exists
+ROI_set_folder = fullfile(tmfc.project_path,'ROI_sets',ROI_set_name);
+if isfolder(ROI_set_folder)
+    answer = questdlg( ...
+        sprintf(['The folder for ROI set "%s" already exists.\n\n' ...
+        'All files in this folder will be deleted when creating the new ROI set.\n\n' ...
+        'Do not select input ROI masks stored in this folder.\n\n' ...
+        'Do you want to continue?'],ROI_set_name), ...
+        'Existing ROI set folder', ...
+        'Yes','No','No');
+    if ~strcmp(answer,'Yes')
+        ROI_set = [];
+        return;
+    end
+end
+
 % Specify ROI type
 ROI_type = ROI_type_GUI();
 
